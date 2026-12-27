@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { useRouter } from 'next/navigation'
 import { config } from '../../../config'
 import AdminNav from '../../../components/AdminNav'
+import { formatCalendarDate } from '../../../lib/dates'
 import {
   DollarSign,
   TrendingUp,
@@ -180,7 +181,8 @@ export default function ReportsPage() {
       if (i.status === 'paid') return false
       const refDate = i.date_set || i.invoice_date || i.created_at
       if (!refDate) return false
-      const overdueDate = new Date(refDate)
+      // Date-only strings parse as local midnight, not UTC (which is the evening before)
+      const overdueDate = refDate.length === 10 ? new Date(refDate + 'T00:00:00') : new Date(refDate)
       overdueDate.setDate(overdueDate.getDate() + 30)
       return now > overdueDate
     })
@@ -397,7 +399,7 @@ export default function ReportsPage() {
                     <div>
                       <p className="text-white font-medium">{invoice.customer_name}</p>
                       <p className="text-dark-400 text-sm">
-                        Due: {new Date(invoice.due_date).toLocaleDateString()}
+                        Due: {invoice.due_date ? formatCalendarDate(invoice.due_date, { month: 'numeric', day: 'numeric', year: 'numeric' }) : 'Upon Receipt'}
                       </p>
                     </div>
                     <p className="text-red-400 font-bold">

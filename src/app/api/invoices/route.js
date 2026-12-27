@@ -9,6 +9,7 @@ import {
   calculateInvoiceTotals,
   cleanLineItemsForStorage
 } from '../../../lib/invoiceHelpers';
+import { todayDateString, dateOnly, dueDateWhenSent } from '../../../lib/dates';
 
 // Get Supabase credentials at runtime for serverless
 const getSupabaseUrl = () => process.env.NEXT_PUBLIC_SUPABASE_URL || config.supabase.url;
@@ -143,7 +144,17 @@ export async function POST(request) {
       overage_lbs = Math.max(0, weight_lbs - weight_included_lbs);
     }
 
-    const today = new Date().toISOString().split('T')[0];
+    // Today in Central time. (The server clock is UTC, which is already
+    // "tomorrow" after 6pm Central.)
+    const today = todayDateString();
+    const finalInvoiceDate = dateOnly(invoice_date) || today;
+
+    // No due date given = "Due Upon Receipt". If the invoice is being sent
+    // right now, it can't be due before the day it goes out.
+    let finalDueDate = dateOnly(due_date);
+    if (sent_at) {
+      finalDueDate = dueDateWhenSent(finalDueDate, sent_at);
+    }
 
     // Validate IDs - customer_id expects bigint, booking uses UUID via booking_uuid column
     const validCustomerId = customer_id && /^\d+$/.test(String(customer_id)) ? customer_id : null;
@@ -169,7 +180,7 @@ export async function POST(request) {
       rental_duration,
       delivery_date,
       pickup_date,
-      invoice_date: invoice_date || today,
+      invoice_date: finalInvoiceDate,
       date_set: date_set || delivery_date || today,
       weight_lbs,
       weight_included_lbs,
@@ -183,7 +194,7 @@ export async function POST(request) {
       discount_cents: totals.discount_cents,
       total_cents: totals.total_cents,
       amount_paid_cents: 0,
-      due_date,
+      due_date: finalDueDate,
       notes,
       status,
       sent_at,

@@ -7,6 +7,7 @@
 
 import { Resend } from 'resend';
 import { config } from '../config';
+import { formatCalendarDate } from './dates';
 
 // ============================================
 // HTML Escape Utility (XSS Prevention)
@@ -421,7 +422,7 @@ export function invoiceEmail(invoice) {
 
     ${lineItemsHtml}
 
-    ${invoice.due_date ? `<p style="text-align: center;">Due: ${new Date(invoice.due_date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</p>` : ''}
+    ${invoice.due_date ? `<p style="text-align: center;">Due: ${formatCalendarDate(invoice.due_date, { month: 'long', day: 'numeric', year: 'numeric' })}</p>` : ''}
 
     <p style="text-align: center;">
       <a href="${escapeHtml(invoiceUrl)}" class="btn">View Invoice</a>
@@ -451,7 +452,7 @@ ${config.phone}
 Hi ${invoice.customer_name?.split(' ')[0] || 'there'},
 ${billToText}
 ${lineItemsText}
-${invoice.due_date ? `\nDue Date: ${new Date(invoice.due_date).toLocaleDateString()}` : ''}
+${invoice.due_date ? `\nDue Date: ${formatCalendarDate(invoice.due_date, { month: 'numeric', day: 'numeric', year: 'numeric' })}` : ''}
 
 View Invoice: ${invoiceUrl}
 

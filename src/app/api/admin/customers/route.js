@@ -138,7 +138,7 @@ export async function POST(request) {
       zip: body.zip || null,
       notes: body.notes || null,
       default_payment_method: body.default_payment_method || 'invoice',
-      payment_terms: body.payment_terms || 15,
+      payment_terms: body.payment_terms ?? 15,
       is_vip: body.is_vip || false,
       is_flagged: body.is_flagged || false,
     }

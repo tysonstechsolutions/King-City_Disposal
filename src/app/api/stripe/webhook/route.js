@@ -23,6 +23,7 @@ import Stripe from 'stripe';
 import { config } from '../../../../config';
 import { notifyOwner, notifyCustomer, sendSMS, bookingConfirmationEmail, invoiceEmail, sendEmail } from '../../../../lib/notifications';
 import { findInvoice, markInvoicePaid, recordTransaction, notifyInvoicePaid } from '../../../../lib/stripeBilling';
+import { todayDateString } from '../../../../lib/dates';
 
 // Initialize Stripe lazily to avoid build-time crash when env var is missing
 let _stripe;
@@ -247,7 +248,7 @@ async function createInvoiceForBooking(booking, amountCents, metadata) {
   const dumpsterName = dumpster?.name || booking.dumpster_size;
   const invoiceNumber = await generateInvoiceNumber();
 
-  const today = new Date().toISOString().split('T')[0];
+  const today = todayDateString(); // Central time (the server clock is UTC)
 
   // Build line items from metadata fee breakdown if available
   const basePriceCents = parseInt(metadata?.base_price_cents) || amountCents;

@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import { config } from '../../config'
+import { dateOnly } from '../../lib/dates'
 import {
   Phone,
   Search,
@@ -153,7 +154,9 @@ export default function MyRentalsPage() {
 
   const formatDate = (dateString) => {
     if (!dateString) return 'TBD'
-    return new Date(dateString).toLocaleDateString('en-US', {
+    // Date-only strings parse as local midnight, not UTC (which shows the day before)
+    const d = dateString.length === 10 ? new Date(dateString + 'T00:00:00') : new Date(dateString)
+    return d.toLocaleDateString('en-US', {
       weekday: 'short',
       month: 'short',
       day: 'numeric',
@@ -381,7 +384,7 @@ export default function MyRentalsPage() {
                         )}
                       </p>
                       <p className="text-dark-400 text-sm">
-                        {invoice.status === 'paid' ? 'Paid' : `Due: ${formatDate(invoice.dueDate)}`}
+                        {invoice.status === 'paid' ? 'Paid' : `Due: ${formatDate(dateOnly(invoice.dueDate))}`}
                       </p>
                     </div>
                   </div>

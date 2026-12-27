@@ -6,6 +6,7 @@ import Link from 'next/link'
 import { config } from '../../../../config'
 import { useToast } from '../../../../components/Toast'
 import { calculateInvoiceTotals, countTaxableRentals, FLAT_TAX_CENTS } from '../../../../lib/invoiceHelpers'
+import { todayDateString, calculateDueDate, formatCalendarDate } from '../../../../lib/dates'
 import {
   ArrowLeft,
   Plus,
@@ -57,10 +58,7 @@ function CreateInvoiceContent() {
     rental_duration: '10-day',
     delivery_date: '',
     pickup_date: '',
-    invoice_date: (() => {
-      const d = new Date();
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    })(), // Invoice date (uses local date, not UTC)
+    invoice_date: todayDateString(), // Invoice date (today in Central time, not UTC)
     date_set: '', // Date dumpster was serviced
     weight_tons: '',
     weight_included_tons: 3, // 3 tons default (matches config)
@@ -185,7 +183,7 @@ function CreateInvoiceContent() {
       customer_email: customer.email || '',
       customer_address: [customer.address, customer.city, customer.state, customer.zip].filter(Boolean).join(', '),
       service_address: prev.service_address || customer.address,
-      payment_terms: customer.payment_terms || 15,
+      payment_terms: customer.payment_terms ?? 15,
     }))
     setShowCustomerSearch(false)
     setCustomerSearch('')
@@ -261,6 +259,12 @@ function CreateInvoiceContent() {
     taxCents,
   })
 
+  // Due date = invoice date + payment terms ("Due on Receipt" = the invoice date).
+  // Date Set does NOT pull the due date earlier - it only drives late fees.
+  // If the invoice goes out later than this date, the server moves the due
+  // date up to the day it is actually sent (see /api/invoices/send).
+  const dueDateStr = calculateDueDate(invoice.invoice_date, invoice.payment_terms)
+
   const handleSubmit = async (sendNow = false) => {
     if (!invoice.customer_name) {
       toast.error('Customer name is required')
@@ -275,22 +279,6 @@ function CreateInvoiceContent() {
     setSaving(true)
 
     try {
-      // Calculate due date: on receipt or date_set, whichever is earlier
-      const today = new Date()
-      let dueDate = new Date(today)
-
-      if (invoice.payment_terms > 0) {
-        dueDate.setDate(dueDate.getDate() + invoice.payment_terms)
-      }
-
-      // If date_set is provided and earlier than calculated due date, use that
-      if (invoice.date_set) {
-        const dateSetDate = new Date(invoice.date_set)
-        if (dateSetDate < dueDate) {
-          dueDate = dateSetDate
-        }
-      }
-
       // Send line items to backend - backend calculates all totals
       const lineItemsToSend = invoice.line_items
         .filter(item => item.description && item.amount_cents > 0)
@@ -320,7 +308,7 @@ function CreateInvoiceContent() {
         weight_included_lbs: invoice.weight_included_tons ? Math.round(parseFloat(invoice.weight_included_tons) * 2000) : null,
         line_items: lineItemsToSend, // Only services - backend calculates tax/fees
         notes: invoice.notes,
-        due_date: dueDate.toISOString().split('T')[0],
+        due_date: dueDateStr,
         include_cc_fee: invoice.include_cc_fee, // Backend uses this to calculate CC fee
         include_tax: invoice.include_tax, // Backend uses this to calculate tax
         tax_cents: calculatedTotals.tax_cents,
@@ -544,6 +532,10 @@ function CreateInvoiceContent() {
                   <option value={15}>Net 15</option>
                   <option value={30}>Net 30</option>
                 </select>
+                <p className="text-xs text-dark-500 mt-1">
+                  Due date: {formatCalendarDate(dueDateStr, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' })}
+                  {' '}(never earlier than the day it is sent)
+                </p>
               </div>
             </div>
           </div>
@@ -596,7 +588,7 @@ function CreateInvoiceContent() {
                   className="w-full px-3 py-2 border bg-dark-700 text-white border-dark-600 rounded-lg focus:ring-2 focus:ring-primary/20 focus:border-primary outline-none"
                 />
                 <p className="text-sm text-dark-500 mt-1">
-                  Late fees apply 30 days after this date. Invoice is due on receipt or this date, whichever is earlier.
+                  Late fees apply 30 days after this date. It does not change the due date.
                 </p>
               </div>
             </div>
@@ -927,19 +919,6 @@ function CreateInvoiceContent() {
             // Save as draft first, then redirect to invoice page with payment modal open
             setSaving(true)
             try {
-              // Calculate due date
-              const today = new Date()
-              let dueDate = new Date(today)
-              if (invoice.payment_terms > 0) {
-                dueDate.setDate(dueDate.getDate() + invoice.payment_terms)
-              }
-              if (invoice.date_set) {
-                const dateSetDate = new Date(invoice.date_set)
-                if (dateSetDate < dueDate) {
-                  dueDate = dateSetDate
-                }
-              }
-
               // Send line items to backend - backend calculates totals
               const lineItemsToSend = invoice.line_items
                 .filter(item => item.description && item.amount_cents > 0)
@@ -969,7 +948,7 @@ function CreateInvoiceContent() {
                 weight_included_lbs: invoice.weight_included_tons ? Math.round(parseFloat(invoice.weight_included_tons) * 2000) : null,
                 line_items: lineItemsToSend, // Only services - backend calculates tax/fees
                 notes: invoice.notes,
-                due_date: dueDate.toISOString().split('T')[0],
+                due_date: dueDateStr,
                 include_cc_fee: invoice.include_cc_fee, // Backend uses this
                 include_tax: invoice.include_tax, // Backend uses this
                 tax_cents: calculatedTotals.tax_cents,
@@ -1026,8 +1005,8 @@ function InvoicePreviewModal({ invoice, calculatedTotals, config, onClose, onSen
     })
   }
 
-  const dueDate = new Date()
-  dueDate.setDate(dueDate.getDate() + (invoice.payment_terms || 15))
+  // Same due date that gets saved (invoice date + payment terms)
+  const dueDate = calculateDueDate(invoice.invoice_date, invoice.payment_terms)
 
   const lineItems = invoice.line_items.filter(item => item.description && item.amount_cents > 0)
 
@@ -1094,7 +1073,7 @@ function InvoicePreviewModal({ invoice, calculatedTotals, config, onClose, onSen
               ${invoice.customer_email ? `<p>✉️ ${invoice.customer_email}</p>` : ''}
             </div>
             <div style="text-align: right;">
-              <p><span style="color: #666;">Invoice Date:</span> ${formatDate(invoice.invoice_date ? new Date(invoice.invoice_date + 'T00:00:00') : new Date())}</p>
+              <p><span style="color: #666;">Invoice Date:</span> ${formatDate(invoice.invoice_date || todayDateString())}</p>
               <p><span style="color: #666;">Due Date:</span> ${invoice.payment_terms === 0 ? 'Due Upon Receipt' : formatDate(dueDate)}</p>
             </div>
           </div>
@@ -1248,7 +1227,7 @@ function InvoicePreviewModal({ invoice, calculatedTotals, config, onClose, onSen
                   <div className="space-y-1">
                     <div className="flex md:justify-end gap-2">
                       <span className="text-neutral-400">Invoice Date:</span>
-                      <span className="font-medium">{formatDate(invoice.invoice_date ? new Date(invoice.invoice_date + 'T00:00:00') : new Date())}</span>
+                      <span className="font-medium">{formatDate(invoice.invoice_date || todayDateString())}</span>
                     </div>
                     <div className="flex md:justify-end gap-2">
                       <span className="text-neutral-400">Due Date:</span>

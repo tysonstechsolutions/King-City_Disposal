@@ -6,6 +6,7 @@ import { config } from '../../../../config'
 import AdminNav from '../../../../components/AdminNav'
 import { getCustomerReviewReason, clearCustomerReview } from '../../../../lib/reviewReason'
 import { useToast } from '../../../../components/Toast'
+import { todayDateString, addDays } from '../../../../lib/dates'
 import {
   ArrowLeft,
   User,
@@ -398,7 +399,9 @@ export default function CustomerDetailPage() {
 
   const formatDate = (dateStr) => {
     if (!dateStr) return '-'
-    return new Date(dateStr).toLocaleDateString('en-US', {
+    // Date-only strings parse as local midnight, not UTC (which shows the day before)
+    const d = dateStr.length === 10 ? new Date(dateStr + 'T00:00:00') : new Date(dateStr)
+    return d.toLocaleDateString('en-US', {
       month: 'short',
       day: 'numeric',
       year: 'numeric',
@@ -928,7 +931,7 @@ function NewInvoiceModal({ customer, onClose, onSubmit, loading, onValidationErr
     description: '',
     amount: '',
     service_address: customer.address || '',
-    due_date: new Date(Date.now() + 15 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+    due_date: addDays(todayDateString(), 15), // Net 15 from today (Central time)
     notes: '',
   })
 

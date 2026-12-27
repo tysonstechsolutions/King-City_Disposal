@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { config } from '../../../config'
 import AdminNav from '../../../components/AdminNav'
 import { useToast } from '../../../components/Toast'
+import { dateOnly } from '../../../lib/dates'
 import {
   FileText,
   Plus,
@@ -579,7 +580,7 @@ export default function InvoicesPage() {
                         )}
                         <span className="flex items-center gap-1">
                           <Calendar className="w-3.5 h-3.5" />
-                          {invoice.due_date ? `Due ${formatDate(invoice.due_date)}` : 'Due Upon Receipt'}
+                          {invoice.due_date ? `Due ${formatDate(dateOnly(invoice.due_date))}` : 'Due Upon Receipt'}
                         </span>
                       </div>
                     </div>

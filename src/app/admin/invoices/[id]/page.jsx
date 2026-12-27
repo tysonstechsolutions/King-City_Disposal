@@ -6,6 +6,7 @@ import Link from 'next/link'
 import AdminNav from '../../../../components/AdminNav'
 import { formatWeight } from '../../../../lib/constants'
 import { useToast } from '../../../../components/Toast'
+import { dateOnly, dateInBusinessZone } from '../../../../lib/dates'
 import {
   ArrowLeft,
   Phone,
@@ -150,7 +151,8 @@ export default function InvoiceDetailPage() {
     if (!inv || inv.status === 'paid') return false
     const refDate = inv.date_set || inv.invoice_date || inv.created_at
     if (!refDate) return false
-    const overdueDate = new Date(refDate)
+    // Date-only strings parse as local midnight, not UTC (which is the evening before)
+    const overdueDate = refDate.length === 10 ? new Date(refDate + 'T00:00:00') : new Date(refDate)
     overdueDate.setDate(overdueDate.getDate() + 30)
     return new Date() > overdueDate
   }
@@ -811,7 +813,7 @@ export default function InvoiceDetailPage() {
                       <label className="block text-sm font-medium text-dark-200 mb-1">Sent Date</label>
                       <input
                         type="date"
-                        value={editedInvoice.sent_at ? editedInvoice.sent_at.split('T')[0] : ''}
+                        value={editedInvoice.sent_at ? (dateInBusinessZone(editedInvoice.sent_at) || '') : ''}
                         onChange={(e) => setEditedInvoice({
                           ...editedInvoice,
                           sent_at: e.target.value ? new Date(e.target.value + 'T12:00:00Z').toISOString() : null,
@@ -1175,7 +1177,7 @@ export default function InvoiceDetailPage() {
                 </div>
                 <div className="flex justify-between">
                   <span className="text-dark-400">Due Date</span>
-                  <span className="font-medium">{invoice.due_date ? formatDate(invoice.due_date) : 'Due Upon Receipt'}</span>
+                  <span className="font-medium">{invoice.due_date ? formatDate(dateOnly(invoice.due_date)) : 'Due Upon Receipt'}</span>
                 </div>
                 {invoice.sent_at && (
                   <div className="flex justify-between">

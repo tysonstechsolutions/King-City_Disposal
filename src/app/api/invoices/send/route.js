@@ -7,6 +7,7 @@ import { NextResponse } from 'next/server';
 import { config } from '../../../../config';
 import { sendEmail, invoiceEmail } from '../../../../lib/notifications';
 import { requireAdminAuth } from '../../../../lib/adminAuth';
+import { todayDateString, dateOnly, daysBetween, dueDateWhenSent, formatCalendarDate } from '../../../../lib/dates';
 
 const supabaseUrl = config.supabase.url;
 const getSupabaseKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY || config.supabase.anonKey;
@@ -96,18 +97,26 @@ export async function POST(request) {
     const invoiceUrl = `${siteUrl}/invoice/${invoice.invoice_number}`;
 
     const formatCurrency = (cents) => `$${(cents / 100).toFixed(2)}`;
-    const formatDate = (dateStr) => {
-      if (!dateStr) return '';
-      const d = dateStr.length === 10 ? new Date(dateStr + 'T00:00:00') : new Date(dateStr);
-      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    };
+    const formatDate = (dateStr) => formatCalendarDate(dateStr, { month: 'short', day: 'numeric' });
+
+    // An invoice can't be due before the customer has it. When a draft goes
+    // out for the first time, a due date saved earlier than the send day (the
+    // invoice was written a day or more before it was sent) moves up to the
+    // day it is sent. Re-sends and reminders never change the due date, so an
+    // invoice that is genuinely overdue stays overdue.
+    const isFirstSend = invoice.status === 'draft';
+    const sentAt = invoice.sent_at || new Date().toISOString();
+    const storedDueDate = dateOnly(invoice.due_date);
+    const dueDate = isFirstSend ? dueDateWhenSent(storedDueDate, sentAt) : storedDueDate;
+    invoice.due_date = dueDate; // the text and email below show this date
+
+    const today = todayDateString();
 
     // Build message
     let message;
     if (reminder) {
-      const daysOverdue = invoice.due_date 
-        ? Math.floor((new Date() - new Date(invoice.due_date)) / (1000 * 60 * 60 * 24))
-        : 0;
+      // Whole calendar days past the due date, counted in Central time
+      const daysOverdue = Math.max(0, daysBetween(dueDate, today) || 0);
 
       if (daysOverdue > 0) {
         message = `⚠️ PAYMENT OVERDUE
@@ -127,7 +136,7 @@ Questions? Reply to this text or call ${config.phone}
 
 Invoice: ${invoice.invoice_number}
 Amount Due: ${formatCurrency(invoice.balance_due_cents || invoice.total_cents)}
-Due Date: ${formatDate(invoice.due_date)}
+Due Date: ${formatDate(invoice.due_date) || 'Upon Receipt'}
 
 💳 Pay Now: ${invoiceUrl}
 
@@ -138,7 +147,7 @@ Due Date: ${formatDate(invoice.due_date)}
 
 Invoice: ${invoice.invoice_number}
 Amount: ${formatCurrency(invoice.total_cents)}
-Due: ${formatDate(invoice.due_date)}
+Due: ${formatDate(invoice.due_date) || 'Upon Receipt'}
 
 ${invoice.service_address ? `📍 ${invoice.service_address}\n` : ''}${invoice.dumpster_size ? `🚛 ${invoice.dumpster_size}\n` : ''}
 💳 View & Pay: ${invoiceUrl}
@@ -165,7 +174,7 @@ Questions? Reply to this text or call ${config.phone}
         const emailResult = await sendEmail({
           to: invoice.customer_email,
           subject: reminder
-            ? `Payment ${invoice.due_date && new Date(invoice.due_date) < new Date() ? 'Overdue' : 'Reminder'}: Invoice ${invoice.invoice_number}`
+            ? `Payment ${dueDate && dueDate < today ? 'Overdue' : 'Reminder'}: Invoice ${invoice.invoice_number}`
             : `Invoice ${invoice.invoice_number} from ${config.businessName}`,
           html,
           text,
@@ -184,8 +193,11 @@ Questions? Reply to this text or call ${config.phone}
     // Update invoice status
     const updateData = {
       status: invoice.status === 'draft' ? 'sent' : invoice.status,
-      sent_at: invoice.sent_at || new Date().toISOString(),
+      sent_at: sentAt,
     };
+    if (dueDate !== storedDueDate) {
+      updateData.due_date = dueDate;
+    }
 
     if (reminder) {
       updateData.reminder_count = (invoice.reminder_count || 0) + 1;

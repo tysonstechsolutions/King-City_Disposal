@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { useParams } from 'next/navigation'
 import Image from 'next/image'
 import { config } from '../../../config'
+import { dateOnly } from '../../../lib/dates'
 import {
   FileText,
   Calendar,
@@ -275,7 +276,7 @@ export default function CustomerInvoicePage() {
                   <p className="font-semibold text-red-800 print:text-black print:text-sm">Payment Overdue</p>
                   <p className="text-sm text-red-600 print:text-gray-600 print:text-xs">
                     {invoice.due_date
-                      ? `Was due ${formatDate(invoice.due_date)}`
+                      ? `Was due ${formatDate(dateOnly(invoice.due_date))}`
                       : 'Please pay as soon as possible'}
                   </p>
                 </div>
@@ -308,7 +309,7 @@ export default function CustomerInvoicePage() {
                   <div className="flex md:justify-end gap-2">
                     <span className="text-dark-400 print:text-gray-500">Due:</span>
                     <span className="font-medium print:text-black">
-                      {invoice.due_date ? formatDate(invoice.due_date) : 'Due Upon Receipt'}
+                      {invoice.due_date ? formatDate(dateOnly(invoice.due_date)) : 'Due Upon Receipt'}
                     </span>
                   </div>
                 </div>
