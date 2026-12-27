@@ -52,7 +52,7 @@ function DumpstersFAQSchema() {
 }
 
 export const metadata = {
-  title: `Dumpster Sizes - 20 & 30 Yard Roll-Off Dumpsters | ${config.businessName}`,
+  title: 'Dumpster Sizes - 20 & 30 Yard Roll-Off Dumpsters',
   description: `Compare dumpster sizes for your project. 20 and 30 yard roll-off dumpsters available for delivery in ${config.address.city}, IL and surrounding areas. Side-by-side dimensions, weight limits, and best uses.`,
   alternates: {
     canonical: `${config.websiteUrl}/dumpsters`,

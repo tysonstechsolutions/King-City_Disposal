@@ -103,3 +103,24 @@ export function formatCalendarDate(
   const [y, m, d] = s.split('-').map(Number);
   return new Date(y, m - 1, d).toLocaleDateString('en-US', options);
 }
+
+// For an invoice that was already sent with a due date EARLIER than the day
+// it went out, returns the due date it should have (the send day, Central
+// time). Returns null when there is nothing to fix.
+// Skipped on purpose: void invoices, invoices never sent, and imported ones
+// (Import saves a created time of exactly midnight UTC; their real send date
+// is unknown, so their due date is left alone).
+export function dueDateRepairFor(invoice) {
+  if (!invoice || !invoice.sent_at || invoice.status === 'void') return null;
+  const due = dateOnly(invoice.due_date);
+  const sentDay = dateInBusinessZone(invoice.sent_at);
+  if (!due || !sentDay || due >= sentDay) return null;
+
+  const created = invoice.created_at ? new Date(invoice.created_at) : null;
+  const imported = created && !Number.isNaN(created.getTime()) &&
+    created.getUTCHours() === 0 && created.getUTCMinutes() === 0 &&
+    created.getUTCSeconds() === 0 && created.getUTCMilliseconds() === 0;
+  if (imported) return null;
+
+  return sentDay;
+}
