@@ -219,7 +219,10 @@ export default function CustomerDetailPage() {
     try {
       const response = await fetch('/api/invoices/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${sessionStorage.getItem('adminToken')}`,
+        },
         body: JSON.stringify({ invoice_id: invoiceId }),
       })
       if (response.ok) {
