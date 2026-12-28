@@ -474,4 +474,44 @@ export function isInServiceArea(lat, lng) {
   return distance <= config.serviceRadius;
 }
 
+// What an online booking actually charges at checkout: the rental price plus
+// any special-item fees, the flat rental tax and the card processing fee.
+// The booking page, the chat widget and /api/book all use this one function
+// so the total a customer sees is the total Stripe charges.
+export function calculateCheckoutTotals(baseCents, surchargeCents = 0) {
+  const base = Math.max(0, Math.round(baseCents || 0));
+  const surcharges = Math.max(0, Math.round(surchargeCents || 0));
+  const taxCents = config.payments.flatRentalTaxCents || 0;
+  const rate = config.payments.stripeProcessingRate || 0;
+  const flat = config.payments.stripeProcessingFlat || 0;
+  const beforeFee = base + surcharges + taxCents;
+  // Fee is sized so that after the card processor takes its cut, the
+  // business still receives the full amount before the fee.
+  const cardFeeCents = Math.round((beforeFee + flat) / (1 - rate) - beforeFee);
+  return {
+    baseCents: base,
+    surchargeCents: surcharges,
+    taxCents,
+    cardFeeCents,
+    totalCents: beforeFee + cardFeeCents,
+  };
+}
+
+// Special-item fees (mattress, couch, ...) for the counts a customer entered,
+// priced from config.surchargeItems. Items without a set fee are ignored.
+export function calculateSurcharges(surcharges) {
+  const lines = [];
+  let totalCents = 0;
+  Object.entries(surcharges || {}).forEach(([item, count]) => {
+    const def = config.surchargeItems.find(s => s.item === item);
+    const qty = Math.floor(Number(count) || 0);
+    if (def && def.fee && qty > 0) {
+      const cents = def.fee * 100 * qty;
+      lines.push({ item: def.item, count: qty, cents });
+      totalCents += cents;
+    }
+  });
+  return { lines, totalCents };
+}
+
 export default config;

@@ -2,7 +2,8 @@
 
 import { useState, useEffect, useRef, useCallback } from 'react'
 import { usePathname } from 'next/navigation'
-import { config } from '../config'
+import { config, calculateCheckoutTotals, calculateSurcharges } from '../config'
+import { todayDateString, addDays } from '../lib/dates'
 import {
   Truck,
   X,
@@ -479,6 +480,12 @@ export default function ChatbotWidget() {
     })
     const basePrice = dumpster?.pricing[currentBookingData.duration] || 0
     const totalPrice = basePrice + surchargeTotal
+    // What the payment page will actually charge (adds tax + card fee)
+    const amountDue = (calculateCheckoutTotals(
+      basePrice * 100,
+      calculateSurcharges(currentBookingData.surcharges).totalCents
+    ).totalCents / 100).toFixed(2)
+    let needsRetry = false
 
     try {
       const response = await fetch('/api/book', {
@@ -496,7 +503,8 @@ export default function ChatbotWidget() {
           placementNotes: currentBookingData.placementNotes,
           dumpsterSize: currentBookingData.size,
           rentalDuration: currentBookingData.duration,
-          deliveryDate: currentBookingData.deliveryDate,
+          // Send the exact calendar day (YYYY-MM-DD), not the button's label
+          deliveryDate: currentBookingData.deliveryDateRaw || currentBookingData.deliveryDate,
           priceCents: totalPrice * 100,
           projectType: currentBookingData.projectType,
           surcharges: currentBookingData.surcharges,
@@ -508,7 +516,7 @@ export default function ChatbotWidget() {
 
       if (response.ok && result.success) {
         if (result.checkoutUrl) {
-          await addBotMessage(`Booking saved! Redirecting you to payment...\n\nTotal: $${totalPrice}`)
+          await addBotMessage(`Booking saved! Redirecting you to payment...\n\nTotal with tax and card fee: $${amountDue}`)
           // Short delay so user can see the message
           setTimeout(() => {
             window.location.href = result.checkoutUrl
@@ -519,23 +527,30 @@ export default function ChatbotWidget() {
       } else {
         console.error('Booking API error:', response.status, result)
         const errorMsg = result.error || result.message || `Server error (${response.status})`
-        await addBotMessage(`Something went wrong: ${errorMsg}\n\nCall us at ${config.phone} and we'll get you set up.`)
+        await addBotMessage(`Something went wrong: ${errorMsg}\n\nYou can try again below, or call us at ${config.phone} and we'll get you set up.`)
+        needsRetry = true
       }
     } catch (error) {
       console.error('Booking error:', error)
       setIsTyping(false)
-      await addBotMessage(`Couldn't submit online.\n\nCall us at ${config.phone} - we'll book it for you!`)
+      await addBotMessage(`Couldn't submit online.\n\nYou can try again below, or call us at ${config.phone} - we'll book it for you!`)
+      needsRetry = true
     }
 
-    setStep(STEPS.COMPLETE)
+    // On a failure, leave the order summary up so the customer can try again
+    // instead of hitting a dead end.
+    setStep(needsRetry ? STEPS.SUMMARY : STEPS.COMPLETE)
   }
 
   const getAvailableDates = () => {
+    // Calendar days are plain YYYY-MM-DD text. The old version built the value
+    // through UTC, so in the evening the button showed one day and the booking
+    // was saved for the day before.
     const dates = []
-    const today = new Date()
+    const today = todayDateString()
     for (let i = 1; i <= 14; i++) {
-      const date = new Date(today)
-      date.setDate(today.getDate() + i)
+      const value = addDays(today, i)
+      const date = new Date(value + 'T12:00:00')
       if (date.getDay() !== 0) {
         dates.push({
           label: date.toLocaleDateString('en-US', {
@@ -543,7 +558,7 @@ export default function ChatbotWidget() {
             month: 'short',
             day: 'numeric'
           }),
-          value: date.toISOString().split('T')[0] // YYYY-MM-DD
+          value // YYYY-MM-DD
         })
       }
     }
@@ -661,6 +676,13 @@ export default function ChatbotWidget() {
     })
     return total
   }
+
+  // What the payment page will actually charge (rental + special item fees +
+  // sales tax + card processing fee), so the summary shows the real total.
+  const summaryTotals = calculateCheckoutTotals(
+    (selectedDumpster?.pricing[bookingData.duration] || 0) * 100,
+    calculateSurcharges(bookingData.surcharges).totalCents
+  )
 
   // Use smaller size on non-homepage
   const isHomepage = pathname === '/'
@@ -1244,16 +1266,16 @@ export default function ChatbotWidget() {
                 {/* Total */}
                 <div className="bg-primary/10 border border-primary-500/30 rounded-xl p-4">
                   <div className="flex justify-between items-center">
-                    <span className="text-white font-bold text-lg">Total</span>
+                    <span className="text-white font-bold text-lg">Total due today</span>
                     <span className="text-primary-400 font-bold text-2xl">
-                      ${(selectedDumpster?.pricing[bookingData.duration] || 0) + getSurchargeTotal()}
+                      ${(summaryTotals.totalCents / 100).toFixed(2)}
                     </span>
                   </div>
-                  {getSurchargeTotal() > 0 && (
-                    <p className="text-dark-400 text-xs mt-1">
-                      Includes ${getSurchargeTotal()} in surcharges
-                    </p>
-                  )}
+                  <p className="text-dark-400 text-xs mt-1">
+                    ${(summaryTotals.baseCents / 100).toFixed(2)} rental
+                    {summaryTotals.surchargeCents > 0 && ` + $${(summaryTotals.surchargeCents / 100).toFixed(2)} special item fees`}
+                    {` + $${(summaryTotals.taxCents / 100).toFixed(2)} sales tax + $${(summaryTotals.cardFeeCents / 100).toFixed(2)} card processing fee`}
+                  </p>
                 </div>
 
                 <button

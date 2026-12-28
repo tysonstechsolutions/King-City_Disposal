@@ -36,6 +36,11 @@ function PaymentSuccessContent() {
     if (!bookingId && !sessionId) return
     fired.current = true
 
+    // Paid: the answers saved for "came back without paying" are no longer needed.
+    try {
+      sessionStorage.removeItem('kcd_booking_draft')
+    } catch (e) {}
+
     const amountParam = searchParams.get('amount')
     const valueDollars = amountParam ? Number(amountParam) / 100 : undefined
 

@@ -1,12 +1,14 @@
 // ============================================
 // CONTACT FORM SUBMISSION
 // ============================================
-// Receives messages from the public contact form, sends an SMS to the
-// owner and (if configured) an email to the billing inbox.
+// Receives messages from the public contact form, texts the owner's phone(s)
+// and emails the billing inbox. The customer is only told "Message Sent" when
+// at least one of those actually went out; otherwise they are asked to call,
+// so a message can never silently disappear.
 
 import { NextResponse } from 'next/server';
 import { config } from '../../../config';
-import { sendSMS, sendEmail } from '../../../lib/notifications';
+import { sendSMS, sendEmail, notifyOwner } from '../../../lib/notifications';
 import { logger } from '../../../lib/logger';
 
 export const dynamic = 'force-dynamic';
@@ -25,6 +27,41 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+const last10Digits = (value) => String(value || '').replace(/\D/g, '').slice(-10);
+
+// Text the team. Uses the same owner/billing/operations numbers as every
+// other alert on the site. The old code texted the public business number
+// instead; when that number is the Twilio line itself, Twilio refuses the
+// message (a number cannot text itself) and nobody was told.
+async function textTheTeam(message) {
+  let delivered = false;
+
+  try {
+    const result = await notifyOwner(message);
+    const attempts = result?.sms || [];
+    delivered = attempts.some(r => r.success);
+    if (!delivered) {
+      logger.error('Contact form text not delivered to team numbers', null, {
+        attempts: attempts.map(r => ({ phone: `***${last10Digits(r.phone).slice(-4)}`, error: r.error })),
+      });
+    }
+
+    // Fallback: the public number, but only when it is a real phone (not the
+    // Twilio sending number) and was not already tried above.
+    const publicNumber = last10Digits(config.phoneRaw);
+    const twilioNumber = last10Digits(process.env.TWILIO_PHONE_NUMBER);
+    const alreadyTried = attempts.some(r => last10Digits(r.phone) === publicNumber);
+    if (!delivered && publicNumber && publicNumber !== twilioNumber && !alreadyTried) {
+      const fallback = await sendSMS(config.phoneRaw, message);
+      delivered = !!fallback?.success;
+    }
+  } catch (e) {
+    logger.error('Contact SMS failed', e);
+  }
+
+  return delivered;
 }
 
 export async function POST(request) {
@@ -57,20 +94,18 @@ export async function POST(request) {
       return NextResponse.json({ success: true }); // pretend success to bots
     }
 
-    // SMS to owner — short, no formatting tricks.
+    // Text to the team — short, no formatting tricks.
     const ownerSms = `📩 New contact form\n\n${name}\n${phone || 'no phone'}\n${email || 'no email'}\n\n${message.slice(0, 700)}`;
-    try {
-      await sendSMS(config.phoneRaw || process.env.OWNER_PHONE, ownerSms);
-    } catch (e) {
-      logger.error('Contact SMS failed', e);
-    }
+    const textDelivered = await textTheTeam(ownerSms);
 
-    // Email to billing inbox if configured.
-    if (process.env.RESEND_API_KEY && config.billingEmail) {
+    // Email to the billing inbox. Replying to it answers the customer directly.
+    let emailDelivered = false;
+    if (config.billingEmail) {
       try {
-        await sendEmail({
+        const emailResult = await sendEmail({
           to: config.billingEmail,
           subject: `Contact form: ${name}`,
+          replyTo: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : undefined,
           html: `<div style="font-family:Arial,sans-serif">
             <h2>New contact form submission</h2>
             <p><strong>Name:</strong> ${escapeHtml(name)}</p>
@@ -81,14 +116,31 @@ export async function POST(request) {
           </div>`,
           text: `New contact form\n\nName: ${name}\nPhone: ${phone}\nEmail: ${email}\n\n${message}`,
         });
+        emailDelivered = !!emailResult?.success;
+        if (!emailDelivered) {
+          logger.error('Contact email not delivered', null, { error: emailResult?.error });
+        }
       } catch (e) {
         logger.error('Contact email failed', e);
       }
     }
 
+    // Nothing reached the team: be honest so the customer calls instead of
+    // waiting on a reply that will never come.
+    if (!textDelivered && !emailDelivered) {
+      logger.error('Contact form message reached nobody', null, { name, hasPhone: !!phone, hasEmail: !!email });
+      return NextResponse.json(
+        { error: `We couldn't send your message just now. Please call or text us at ${config.phone}.` },
+        { status: 502 }
+      );
+    }
+
     return NextResponse.json({ success: true });
   } catch (error) {
     logger.error('Contact form error', error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+    return NextResponse.json(
+      { error: `Something went wrong sending your message. Please call or text us at ${config.phone}.` },
+      { status: 500 }
+    );
   }
 }

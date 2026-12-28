@@ -1,9 +1,10 @@
 import { NextResponse } from 'next/server';
-import { config, isInServiceArea } from '../../../config';
+import { config, isInServiceArea, calculateCheckoutTotals, calculateSurcharges } from '../../../config';
 import { notifyOwner } from '../../../lib/notifications';
 import { bookingSchema, validateInput } from '../../../lib/validations';
 import { logger } from '../../../lib/logger';
 import { bookingRateLimit } from '../../../lib/rateLimit';
+import { todayDateString, formatCalendarDate } from '../../../lib/dates';
 
 const supabaseUrl = config.supabase.url;
 const getSupabaseKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY || config.supabase.anonKey;
@@ -29,7 +30,7 @@ async function findOrCreateCustomer({ name, phone, email, address, city, zip }) 
   // Try to find existing customer by phone or email
   const conditions = [];
   if (cleanPhone.length >= 10) {
-    conditions.push(`phone.ilike.%${cleanPhone.slice(-10)}%`);
+    conditions.push(`phone.ilike.*${cleanPhone.slice(-10)}*`);
   }
   if (sanitizedEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sanitizedEmail)) {
     conditions.push(`email.ilike.${encodeURIComponent(sanitizedEmail)}`);
@@ -54,7 +55,7 @@ async function findOrCreateCustomer({ name, phone, email, address, city, zip }) 
         // Update customer stats and city/zip if provided
         const updateData = {
           total_jobs: (existing[0].total_jobs || 0) + 1,
-          last_job_date: new Date().toISOString().split('T')[0],
+          last_job_date: todayDateString(),
         };
         // Update city/zip if they were provided but customer doesn't have them
         if (city && !existing[0].city) updateData.city = city;
@@ -113,7 +114,7 @@ async function findOrCreateCustomer({ name, phone, email, address, city, zip }) 
         state,
         zip: customerZip,
         total_jobs: 1,
-        last_job_date: new Date().toISOString().split('T')[0],
+        last_job_date: todayDateString(),
         notes: 'Auto-created from online booking',
       }),
     }
@@ -266,6 +267,15 @@ export async function POST(request) {
     // Always trust the server-computed price, ignore the client value entirely.
     const priceCents = expectedPriceCents;
 
+    // Special-item fees (mattress, couch, ...) the customer added on the review
+    // step. Priced here from config, never from the client. The booking page
+    // has always shown these in the total; they are now part of the charge too.
+    const surchargeInfo = calculateSurcharges(validation.data.surcharges);
+    const totals = calculateCheckoutTotals(priceCents, surchargeInfo.totalCents);
+    const surchargeSummary = surchargeInfo.lines
+      .map(l => `${l.count} x ${l.item}`)
+      .join(', ');
+
     // ============================================
     // SERVICE AREA VALIDATION
     // ============================================
@@ -303,14 +313,25 @@ export async function POST(request) {
       }
     );
 
+    // A matching booking that is still unpaid and pending belongs to a customer
+    // who reached the payment page and left without paying (or whose checkout
+    // failed to open). Reuse that booking so they can try again; only a paid or
+    // already-confirmed booking counts as a real duplicate.
+    let retryBooking = null;
+
     if (duplicateCheckResponse.ok) {
       const existingBookings = await duplicateCheckResponse.json();
-      if (existingBookings && existingBookings.length > 0) {
+      const isAbandoned = (b) => !b.paid && (b.status || 'pending') === 'pending';
+      const realDuplicates = (existingBookings || []).filter(b => !isAbandoned(b));
+      if (realDuplicates.length === 0 && existingBookings && existingBookings.length > 0) {
+        retryBooking = existingBookings[existingBookings.length - 1];
+      }
+      if (realDuplicates.length > 0) {
         logger.warn('Duplicate booking attempt blocked', {
           customerName,
           address,
           deliveryDate: parsedDeliveryDate,
-          existingBookingId: existingBookings[0].id,
+          existingBookingId: realDuplicates[0].id,
         });
         return NextResponse.json(
           {
@@ -325,14 +346,17 @@ export async function POST(request) {
     // ============================================
     // 2. FIND OR CREATE CUSTOMER
     // ============================================
-    const customer = await findOrCreateCustomer({
-      name: customerName,
-      phone: customerPhone,
-      email: customerEmail,
-      address: address,
-      city: city,
-      zip: zip,
-    });
+    // On a retry the customer record already exists from the first attempt.
+    const customer = retryBooking
+      ? (retryBooking.customer_id ? { id: retryBooking.customer_id } : null)
+      : await findOrCreateCustomer({
+          name: customerName,
+          phone: customerPhone,
+          email: customerEmail,
+          address: address,
+          city: city,
+          zip: zip,
+        });
 
     // ============================================
     // 3. SAVE BOOKING TO DATABASE
@@ -349,14 +373,19 @@ export async function POST(request) {
       dumpster_size: dumpsterSize,
       rental_duration: rentalDuration,
       delivery_date: parsedDeliveryDate,
-      price_cents: priceCents || 0,
+      price_cents: (priceCents || 0) + surchargeInfo.totalCents,
       project_type: projectType || null,
       status: 'pending',
       paid: false,
     };
 
-    const dbResponse = await fetch(`${supabaseUrl}/rest/v1/bookings`, {
-      method: 'POST',
+    // New booking: insert. Retry of an unpaid booking: update that same row.
+    const dbResponse = await fetch(
+      retryBooking
+        ? `${supabaseUrl}/rest/v1/bookings?id=eq.${encodeURIComponent(retryBooking.id)}`
+        : `${supabaseUrl}/rest/v1/bookings`,
+      {
+      method: retryBooking ? 'PATCH' : 'POST',
       headers: {
         'Content-Type': 'application/json',
         'apikey': getSupabaseKey(),
@@ -369,14 +398,18 @@ export async function POST(request) {
     if (!dbResponse.ok) {
       const errorText = await dbResponse.text();
       logger.error('Supabase booking save error', null, { error: errorText });
+      // Customers should never see raw database text.
       return NextResponse.json(
-        { error: `Failed to save booking: ${errorText}` },
+        { error: `We couldn't save your booking online. Please call us at ${config.phone} and we'll book it for you.` },
         { status: 500 }
       );
     }
 
-    const savedBooking = await dbResponse.json();
-    logger.info('Booking saved', {
+    let savedBooking = await dbResponse.json();
+    if (retryBooking && (!Array.isArray(savedBooking) || savedBooking.length === 0)) {
+      savedBooking = [{ ...retryBooking, ...bookingData }];
+    }
+    logger.info(retryBooking ? 'Unpaid booking reused for payment retry' : 'Booking saved', {
       booking_id: savedBooking[0]?.id,
       customer: customerName,
       size: dumpsterSize,
@@ -435,18 +468,23 @@ export async function POST(request) {
     // Customer confirmation is sent AFTER payment via webhook
 
     const dumpster = config.dumpsters.find(d => d.id === dumpsterSize);
-    const priceDisplay = priceCents ? `$${(priceCents / 100).toFixed(2)}` : 'TBD';
+    const priceDisplay = priceCents ? `$${(totals.totalCents / 100).toFixed(2)}` : 'TBD';
+    const dateDisplay = formatCalendarDate(parsedDeliveryDate, { weekday: 'short', month: 'short', day: 'numeric' }) || deliveryDate;
+    const extrasLine = surchargeSummary ? `\n➕ Extra items: ${surchargeSummary}` : '';
 
     // Add warning if customer creation failed
     const customerWarning = !customer ? '\n\n⚠️ WARNING: Customer record not created - please add manually!' : '';
 
-    try {
-      await notifyOwner(
-        `🚛 NEW BOOKING (PENDING PAYMENT)\n\n${customerName}\n📞 ${customerPhone}\n📍 ${address}\n📌 Placement: ${placementNotes || 'Not specified'}\n\n📦 ${dumpster?.name || dumpsterSize}\n📅 ${deliveryDate}\n⏱️ ${rentalDuration}\n💰 ${priceDisplay}\n\n⏳ Awaiting online payment...${customerWarning}`
-      );
-      logger.notification('sms', 'team', true, { booking_id: savedBooking[0]?.id });
-    } catch (notifyError) {
-      logger.error('Team notification failed', notifyError, { booking_id: savedBooking[0]?.id });
+    // The team was already texted on the first attempt; don't text again on a retry.
+    if (!retryBooking) {
+      try {
+        await notifyOwner(
+          `🚛 NEW BOOKING (PENDING PAYMENT)\n\n${customerName}\n📞 ${customerPhone}\n📍 ${address}\n📌 Placement: ${placementNotes || 'Not specified'}\n\n📦 ${dumpster?.name || dumpsterSize}${extrasLine}\n📅 ${dateDisplay}\n⏱️ ${rentalDuration}\n💰 ${priceDisplay}\n\n⏳ Awaiting online payment...${customerWarning}`
+        );
+        logger.notification('sms', 'team', true, { booking_id: savedBooking[0]?.id });
+      } catch (notifyError) {
+        logger.error('Team notification failed', notifyError, { booking_id: savedBooking[0]?.id });
+      }
     }
 
     // ============================================
@@ -475,32 +513,27 @@ export async function POST(request) {
         const durationMatch = rentalDuration.match(/(\d+)-day/);
         const durationLabel = durationMatch ? `${durationMatch[1]}-Day` : '10-Day';
 
-        // Calculate fees - flat $16.88 rental tax
-        const taxCents = config.payments.flatRentalTaxCents || 1688;
-        const stripeRate = config.payments.stripeProcessingRate || 0;
-        const stripeFlat = config.payments.stripeProcessingFlat || 0;
+        // Same totals the booking page shows the customer before they pay
+        // (rental + special-item fees + flat rental tax + card processing fee).
+        const taxCents = totals.taxCents;
+        const stripeFee = totals.cardFeeCents;
 
-        // Stripe fee is calculated on the total after tax
-        const subtotalWithTax = priceCents + taxCents;
-        // To pass Stripe fee to customer: fee = (subtotal + flat) / (1 - rate) - subtotal
-        const stripeFee = Math.round((subtotalWithTax + stripeFlat) / (1 - stripeRate) - subtotalWithTax);
+        const lineItems = [
+          {
+            name: `${dumpster?.name || dumpsterSize} - ${durationLabel} Rental`,
+            description: `Dumpster rental at ${address}. Includes ${dumpster?.weightIncluded || '2 tons'}.`,
+            cents: priceCents,
+          },
+        ];
+        if (surchargeInfo.totalCents > 0) {
+          lineItems.push({ name: 'Special Item Fees', description: surchargeSummary, cents: surchargeInfo.totalCents });
+        }
+        lineItems.push({ name: 'Illinois Sales Tax', cents: taxCents });
+        lineItems.push({ name: 'Card Processing Fee', cents: stripeFee });
 
         const requestBody = new URLSearchParams({
-          'line_items[0][price_data][currency]': 'usd',
-          'line_items[0][price_data][product_data][name]': `${dumpster?.name || dumpsterSize} - ${durationLabel} Rental`,
-          'line_items[0][price_data][product_data][description]': `Dumpster rental at ${address}. Includes ${dumpster?.weightIncluded || '2 tons'}.`,
-          'line_items[0][price_data][unit_amount]': priceCents.toString(),
-          'line_items[0][quantity]': '1',
-          'line_items[1][price_data][currency]': 'usd',
-          'line_items[1][price_data][product_data][name]': 'Illinois Sales Tax',
-          'line_items[1][price_data][unit_amount]': taxCents.toString(),
-          'line_items[1][quantity]': '1',
-          'line_items[2][price_data][currency]': 'usd',
-          'line_items[2][price_data][product_data][name]': 'Card Processing Fee',
-          'line_items[2][price_data][unit_amount]': stripeFee.toString(),
-          'line_items[2][quantity]': '1',
           'mode': 'payment',
-          'success_url': `${siteUrl}/payment-success?booking=${bookingId || ''}&amount=${priceCents + taxCents + stripeFee}&session_id={CHECKOUT_SESSION_ID}`,
+          'success_url': `${siteUrl}/payment-success?booking=${bookingId || ''}&amount=${totals.totalCents}&session_id={CHECKOUT_SESSION_ID}`,
           'cancel_url': `${siteUrl}/book?canceled=true`,
           'metadata[type]': 'booking',
           'metadata[booking_id]': bookingId?.toString() || '',
@@ -510,8 +543,18 @@ export async function POST(request) {
           'metadata[dumpster_size]': dumpsterSize,
           'metadata[address]': address,
           'metadata[base_price_cents]': priceCents.toString(),
+          'metadata[surcharge_cents]': surchargeInfo.totalCents.toString(),
           'metadata[tax_cents]': taxCents.toString(),
           'metadata[stripe_fee_cents]': stripeFee.toString(),
+        });
+        lineItems.forEach((item, i) => {
+          requestBody.append(`line_items[${i}][price_data][currency]`, 'usd');
+          requestBody.append(`line_items[${i}][price_data][product_data][name]`, item.name);
+          if (item.description) {
+            requestBody.append(`line_items[${i}][price_data][product_data][description]`, item.description);
+          }
+          requestBody.append(`line_items[${i}][price_data][unit_amount]`, item.cents.toString());
+          requestBody.append(`line_items[${i}][quantity]`, '1');
         });
 
         if (customerEmail) {

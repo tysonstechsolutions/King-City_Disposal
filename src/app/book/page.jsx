@@ -2,7 +2,8 @@
 
 import { useState, useEffect, useRef, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
-import { config } from '../../config'
+import { config, isInServiceArea, calculateCheckoutTotals, calculateSurcharges } from '../../config'
+import { todayDateString, addDays } from '../../lib/dates'
 import { track, getAttribution, captureAttribution } from '../../lib/analytics'
 import {
   Truck,
@@ -49,6 +50,12 @@ const projectIcons = {
 
 const GOOGLE_MAPS_KEY = config.googleMaps?.apiKey || ""
 
+// Where the customer's answers are kept while they are on the payment page,
+// so backing out of payment brings them back to a filled-in form.
+const BOOKING_DRAFT_KEY = 'kcd_booking_draft'
+
+const formatMoney = (cents) => `$${(cents / 100).toFixed(2)}`
+
 // Wrapper component to handle Suspense boundary for useSearchParams
 export default function BookingPage() {
   return (
@@ -74,6 +81,10 @@ function BookingPageContent() {
   const [submitError, setSubmitError] = useState('')
   const [showProhibited, setShowProhibited] = useState(false)
   const [preselectedFromUrl, setPreselectedFromUrl] = useState(false)
+  // True once the customer picked a size themselves (tapped one, or came in
+  // on a "Book 30 Yard" link). Choosing a project type must not undo that.
+  const [sizePickedByCustomer, setSizePickedByCustomer] = useState(false)
+  const [paymentCanceled, setPaymentCanceled] = useState(false)
 
   // Form data
   const [formData, setFormData] = useState({
@@ -100,16 +111,52 @@ function BookingPageContent() {
       const validSize = config.dumpsters.find(d => d.id === sizeParam)
       if (validSize) {
         setFormData(prev => ({ ...prev, dumpsterSize: sizeParam }))
+        setSizePickedByCustomer(true)
         setPreselectedFromUrl(true)
       }
     }
   }, [searchParams, preselectedFromUrl])
+
+  // Came back from the payment page without paying: say so, and put their
+  // answers back so they can try again with one tap.
+  useEffect(() => {
+    if (searchParams.get('canceled') !== 'true') return
+    setPaymentCanceled(true)
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(BOOKING_DRAFT_KEY) || 'null')
+      const draft = saved?.formData
+      if (draft?.dumpsterSize && draft.customerName && draft.address && draft.customerPhone) {
+        const dateStillGood = draft.deliveryDate && draft.deliveryDate > todayDateString()
+        setFormData(prev => ({ ...prev, ...draft, deliveryDate: dateStillGood ? draft.deliveryDate : '' }))
+        setSizePickedByCustomer(true)
+        setSkipMap(draft.placementLat == null)
+        setCurrentStep(dateStillGood ? 5 : 3)
+      }
+    } catch (e) {
+      // No saved answers (private browsing etc.) - they just start over.
+    }
+  }, [searchParams])
+
+  // Phones can bring this page back exactly as it was when the customer left
+  // for the payment page. Make sure the Book button works again.
+  useEffect(() => {
+    const onPageShow = (event) => {
+      if (event.persisted) setIsSubmitting(false)
+    }
+    window.addEventListener('pageshow', onPageShow)
+    return () => window.removeEventListener('pageshow', onPageShow)
+  }, [])
 
   // Map state
   const [mapLoaded, setMapLoaded] = useState(false)
   const [dumpsterPlaced, setDumpsterPlaced] = useState(false)
   const [rotation, setRotation] = useState(0)
   const [addressValidated, setAddressValidated] = useState(false)
+  const [mapLoading, setMapLoading] = useState(false)
+  const [addressError, setAddressError] = useState('')
+  const [mapAddress, setMapAddress] = useState('')
+  // Customer chose to describe the spot in words instead of using the map
+  const [skipMap, setSkipMap] = useState(false)
 
   // Availability state
   const [availability, setAvailability] = useState({}) // { '20yd': { total: 3, booked: 1, available: 2 }, ... }
@@ -123,6 +170,8 @@ function BookingPageContent() {
   const rotationRef = useRef(0)
   const autocompleteRef = useRef(null)
   const addressInputRef = useRef(null)
+  const mapRequestRef = useRef(0)
+  const mapLoadingRef = useRef(false)
 
   // Get recommended size based on project type
   const getRecommendedSize = () => {
@@ -162,15 +211,18 @@ function BookingPageContent() {
   }
 
   // Generate available dates (next 14 days, excluding Sundays)
+  // Calendar days are handled as plain YYYY-MM-DD text. The old version went
+  // through UTC, so after 6pm Central it skipped tomorrow, offered Sundays
+  // and never offered Mondays.
   const getAvailableDates = () => {
     const dates = []
-    const today = new Date()
+    const today = todayDateString()
     for (let i = 1; i <= 21; i++) {
-      const date = new Date(today)
-      date.setDate(today.getDate() + i)
+      const value = addDays(today, i)
+      const date = new Date(value + 'T12:00:00')
       if (date.getDay() !== 0) { // Skip Sundays
         dates.push({
-          value: date.toISOString().split('T')[0],
+          value,
           label: date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }),
         })
       }
@@ -270,14 +322,20 @@ function BookingPageContent() {
   // Cleanup map when leaving step 2
   useEffect(() => {
     if (currentStep !== 2) {
+      // The address box is rebuilt when the customer comes back to this step,
+      // so the suggestions must be attached again to the new box.
+      autocompleteRef.current = null
+      mapRequestRef.current += 1
+      mapLoadingRef.current = false
+      setMapLoading(false)
       if (polygonRef.current) {
         polygonRef.current.setMap(null)
         polygonRef.current = null
       }
       if (mapRef.current && mapContainerRef.current) {
         mapContainerRef.current.innerHTML = ''
-        mapRef.current = null
       }
+      mapRef.current = null
       setMapLoaded(false)
       // Don't reset dumpsterPlaced if we're past step 2
       if (currentStep < 2) {
@@ -289,6 +347,23 @@ function BookingPageContent() {
 
   // Load map for address
   const loadMap = async (address) => {
+    const query = (address || '').trim()
+    if (query.length < 5) return
+
+    // Only the newest request may draw the map (typing, then picking a
+    // suggestion, can start two lookups).
+    const requestId = ++mapRequestRef.current
+    mapLoadingRef.current = true
+    setMapLoading(true)
+    setAddressError('')
+
+    const stop = (message) => {
+      if (requestId !== mapRequestRef.current) return
+      mapLoadingRef.current = false
+      setMapLoading(false)
+      if (message) setAddressError(message)
+    }
+
     if (!window.google?.maps?.Geocoder) {
       // Wait for Google Maps to load
       await new Promise((resolve) => {
@@ -302,16 +377,40 @@ function BookingPageContent() {
       })
     }
 
-    if (!window.google?.maps?.Geocoder || !mapContainerRef.current) return
+    if (requestId !== mapRequestRef.current) return
+    if (!window.google?.maps?.Geocoder || !mapContainerRef.current) {
+      stop("The map isn't loading right now. You can skip the map and describe the spot instead.")
+      return
+    }
 
+    const center = config.serviceAreaCenter
     const geocoder = new window.google.maps.Geocoder()
-    geocoder.geocode({ address }, (results, status) => {
-      if (status !== 'OK' || !results?.[0]) {
-        setSubmitError('Could not find address. Please check and try again.')
+    const lookup = geocoder.geocode({
+      address: query,
+      componentRestrictions: { country: 'US' },
+      // Prefer matches near our service area when the address is ambiguous
+      bounds: new window.google.maps.LatLngBounds(
+        { lat: center.lat - 0.7, lng: center.lng - 0.9 },
+        { lat: center.lat + 0.7, lng: center.lng + 0.9 }
+      ),
+    }, (results, status) => {
+      if (requestId !== mapRequestRef.current) return
+      if (status !== 'OK' || !results?.[0] || !mapContainerRef.current) {
+        stop("We couldn't find that address on the map. Check the spelling, or skip the map and describe the spot instead.")
         return
       }
 
       const location = results[0].geometry.location
+
+      // A fresh map replaces any earlier one, so any earlier placement is gone
+      if (polygonRef.current) {
+        polygonRef.current.setMap(null)
+        polygonRef.current = null
+      }
+      setDumpsterPlaced(false)
+      setRotation(0)
+      rotationRef.current = 0
+      setFormData(prev => ({ ...prev, placementLat: null, placementLng: null }))
 
       // Create map
       const map = new window.google.maps.Map(mapContainerRef.current, {
@@ -339,8 +438,21 @@ function BookingPageContent() {
         title: 'Delivery Address'
       })
 
+      setMapAddress(results[0].formatted_address || '')
       setMapLoaded(true)
+      stop('')
     })
+    // Newer Google Maps versions also return a promise that rejects when the
+    // address is not found; the callback above already handles that.
+    if (lookup?.catch) lookup.catch(() => {})
+  }
+
+  // Customer typed the address but did not tap a suggestion: load the map anyway.
+  const loadMapForTypedAddress = () => {
+    const typed = (addressInputRef.current?.value || '').trim()
+    if (skipMap || typed.length < 8) return
+    if (mapRef.current || mapLoadingRef.current) return
+    loadMap(typed)
   }
 
   // Calculate polygon corners
@@ -455,32 +567,48 @@ function BookingPageContent() {
     return newRotation
   })
 
-  // Validate current step
-  const canProceed = () => {
+  // Same checks the server runs, done up front so a typo is caught on the step
+  // where it was typed instead of after the last step.
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(formData.customerEmail.trim())
+  const phoneDigits = formData.customerPhone.replace(/\D/g, '')
+  const phoneValid = phoneDigits.length === 10 || (phoneDigits.length === 11 && phoneDigits.startsWith('1'))
+  const hasPlacement = formData.placementLat != null && formData.placementLng != null
+  const outsideServiceArea = hasPlacement && !isInServiceArea(formData.placementLat, formData.placementLng)
+
+  // Why the customer can't continue yet (empty text = they can). Shown above
+  // the Continue button so a grey button is never a mystery.
+  const getBlocker = () => {
     switch (currentStep) {
       case 1:
-        // Also check that selected size is available if date is set
-        if (formData.deliveryDate && formData.dumpsterSize) {
-          if (isSoldOut(formData.dumpsterSize)) return false
-        }
-        return formData.projectType && formData.dumpsterSize
+        if (!formData.projectType) return 'Pick your project type to continue'
+        if (!formData.dumpsterSize) return 'Pick a dumpster size to continue'
+        if (formData.deliveryDate && isSoldOut(formData.dumpsterSize)) return 'That size is sold out for your date - pick the other size'
+        return ''
       case 2:
-        // Name, email, address, and dumpster placement required
-        return formData.customerName && formData.customerEmail && formData.address && dumpsterPlaced
-      case 3:
-        // Check availability for selected date and size
-        if (formData.deliveryDate && formData.dumpsterSize) {
-          if (isSoldOut(formData.dumpsterSize)) return false
+        if (formData.customerName.trim().length < 2) return 'Enter your name to continue'
+        if (!emailValid) return 'Enter a valid email address to continue'
+        if (formData.address.trim().length < 5) return 'Enter the delivery address to continue'
+        if (skipMap) {
+          return formData.placementNotes.trim().length >= 3 ? '' : 'Tell us where to put the dumpster to continue'
         }
-        return formData.deliveryDate
+        if (!hasPlacement) return 'Drop the dumpster on the map to continue (or skip the map below)'
+        if (outsideServiceArea) return 'That spot is outside our online service area - please call us'
+        return ''
+      case 3:
+        if (!formData.deliveryDate) return 'Pick a delivery date to continue'
+        if (isSoldOut(formData.dumpsterSize)) return 'That size is sold out for this date - pick another date'
+        return ''
       case 4:
-        return formData.customerPhone && formData.smsConsent
-      case 5:
-        return true
+        if (!phoneValid) return 'Enter a 10-digit phone number to continue'
+        if (!formData.smsConsent) return 'Check the box above to continue'
+        return ''
       default:
-        return false
+        return ''
     }
   }
+
+  // Validate current step
+  const canProceed = () => currentStep >= 1 && currentStep <= 5 && getBlocker() === ''
 
   // Handle step navigation
   const nextStep = () => {
@@ -501,6 +629,8 @@ function BookingPageContent() {
   const handleSubmit = async () => {
     setIsSubmitting(true)
     setSubmitError('')
+    setPaymentCanceled(false)
+    let leavingForPayment = false
 
     try {
       const totalPrice = getPrice() + getSurchargeTotal()
@@ -520,10 +650,10 @@ function BookingPageContent() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          customerName: formData.customerName,
+          customerName: formData.customerName.trim(),
           customerPhone: formData.customerPhone,
-          customerEmail: formData.customerEmail || null,
-          address: formData.address,
+          customerEmail: formData.customerEmail.trim() || null,
+          address: formData.address.trim(),
           placementLat: formData.placementLat,
           placementLng: formData.placementLng,
           placementNotes: formData.placementNotes || null,
@@ -544,6 +674,12 @@ function BookingPageContent() {
       if (result.success) {
         // Online bookings always require payment
         if (result.checkoutUrl) {
+          // Keep their answers so backing out of the payment page doesn't
+          // mean starting over.
+          try {
+            sessionStorage.setItem(BOOKING_DRAFT_KEY, JSON.stringify({ formData }))
+          } catch (e) {}
+          leavingForPayment = true
           window.location.href = result.checkoutUrl
         } else {
           // This should never happen - payment is required
@@ -556,9 +692,16 @@ function BookingPageContent() {
       console.error('Booking error:', error)
       setSubmitError('Unable to submit booking. Please call us at ' + config.phone)
     } finally {
-      setIsSubmitting(false)
+      // Stay "Submitting..." while the payment page opens, so a second tap
+      // can't send the booking twice.
+      if (!leavingForPayment) setIsSubmitting(false)
     }
   }
+
+  const checkoutTotals = calculateCheckoutTotals(
+    getPrice() * 100,
+    calculateSurcharges(formData.surcharges).totalCents
+  )
 
   const selectedDumpster = config.dumpsters.find(d => d.id === formData.dumpsterSize)
   const recommendedSize = getRecommendedSize()
@@ -622,6 +765,21 @@ function BookingPageContent() {
           </div>
         </div>
 
+        {paymentCanceled && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 mb-6 flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+            <div className="text-sm">
+              <p className="text-white font-medium">Your payment wasn't completed, so your dumpster isn't booked yet.</p>
+              <p className="text-dark-300 mt-1">
+                {currentStep === 5
+                  ? 'Your details are still here - tap Book Now to try again.'
+                  : 'You can pick up where you left off below.'}
+                {' '}Rather book by phone? Call <a href={`tel:${config.phoneRaw}`} className="text-primary font-medium hover:underline">{config.phone}</a>.
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* Step Content */}
         <div className="bg-dark-800 rounded-xl border border-dark-700 p-6 mb-6 shadow-sm">
 
@@ -643,8 +801,12 @@ function BookingPageContent() {
                           setFormData(prev => ({
                             ...prev,
                             projectType: project.id,
-                            // Only auto-select if no size selected yet, or if changing project type
-                            dumpsterSize: recommended || prev.dumpsterSize
+                            // Suggest the recommended size, but never replace a
+                            // size the customer picked themselves (by tapping it
+                            // or by arriving on a "Book 30 Yard" link).
+                            dumpsterSize: (sizePickedByCustomer && prev.dumpsterSize)
+                              ? prev.dumpsterSize
+                              : (recommended || prev.dumpsterSize)
                           }))
                         }}
                         className={`p-4 rounded-xl border-2 transition-all text-left ${
@@ -685,6 +847,7 @@ function BookingPageContent() {
                         onClick={() => {
                           if (!soldOut) {
                             setFormData(prev => ({ ...prev, dumpsterSize: dumpster.id }))
+                            setSizePickedByCustomer(true)
                           }
                         }}
                         disabled={soldOut}
@@ -778,6 +941,9 @@ function BookingPageContent() {
                       className="w-full pl-10 px-4 py-3 border border-dark-600 bg-dark-700 text-white rounded-lg focus:ring-2 focus:ring-primary/50 focus:border-primary outline-none transition-colors"
                     />
                   </div>
+                  {formData.customerEmail.trim().length > 5 && !emailValid && (
+                    <p className="text-xs text-amber-400 mt-1">That email doesn't look complete - check for typos.</p>
+                  )}
                 </div>
               </div>
 
@@ -791,20 +957,42 @@ function BookingPageContent() {
                     type="text"
                     value={formData.address}
                     onChange={(e) => {
-                      setFormData(prev => ({ ...prev, address: e.target.value }))
+                      // A changed address makes any earlier map and placement stale
+                      setFormData(prev => ({ ...prev, address: e.target.value, placementLat: null, placementLng: null }))
                       setAddressValidated(false)
+                      setAddressError('')
+                      setMapAddress('')
+                      mapRequestRef.current += 1
+                      mapLoadingRef.current = false
+                      setMapLoading(false)
+                      if (polygonRef.current) {
+                        polygonRef.current.setMap(null)
+                        polygonRef.current = null
+                      }
+                      mapRef.current = null
                       setMapLoaded(false)
                       setDumpsterPlaced(false)
                     }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault()
+                        e.currentTarget.blur()
+                      }
+                    }}
+                    onBlur={() => {
+                      // Gives a tapped suggestion time to register first
+                      setTimeout(loadMapForTypedAddress, 700)
+                    }}
                     placeholder="Enter your address..."
+                    autoComplete="off"
                     className="w-full pl-12 px-4 py-3 border border-dark-600 bg-dark-700 text-white rounded-lg focus:ring-2 focus:ring-primary/50 focus:border-primary outline-none transition-colors"
                   />
                 </div>
-                <p className="text-xs text-dark-400 mt-2">Start typing and select from suggestions</p>
+                <p className="text-xs text-dark-400 mt-2">Start typing and pick your address from the list. No match? Just type the full address.</p>
               </div>
 
-              {/* Map Container - shows after address validated */}
-              {(addressValidated || formData.address.length > 15) && (
+              {/* Map - shows once there is an address to look up */}
+              {!skipMap && (addressValidated || hasPlacement || formData.address.trim().length >= 8) && (
                 <div className="space-y-4">
                   <div>
                     <h3 className="text-lg font-medium text-white mb-2">Where should we place the dumpster?</h3>
@@ -818,15 +1006,36 @@ function BookingPageContent() {
                       <div ref={mapContainerRef} className="h-full w-full bg-dark-600" />
 
                       {!mapLoaded && (
-                        <div className="absolute inset-0 flex flex-col items-center justify-center bg-dark-700">
-                          <Loader2 className="w-10 h-10 text-primary animate-spin mb-3" />
-                          <p className="text-white font-medium">Loading satellite view...</p>
-                          <button
-                            onClick={() => loadMap(formData.address)}
-                            className="mt-3 text-primary hover:underline text-sm"
-                          >
-                            Click to load map
-                          </button>
+                        <div className="absolute inset-0 flex flex-col items-center justify-center bg-dark-700 px-4 text-center">
+                          {mapLoading ? (
+                            <>
+                              <Loader2 className="w-10 h-10 text-primary animate-spin mb-3" />
+                              <p className="text-white font-medium">Loading satellite view...</p>
+                            </>
+                          ) : hasPlacement ? (
+                            <>
+                              <CheckCircle className="w-10 h-10 text-primary mb-3" />
+                              <p className="text-white font-medium">Dumpster spot saved</p>
+                              <button
+                                type="button"
+                                onClick={() => loadMap(formData.address)}
+                                className="mt-3 bg-dark-600 hover:bg-dark-500 text-white px-4 py-2 rounded-lg text-sm font-medium border border-dark-500"
+                              >
+                                Change the spot
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <MapPin className="w-10 h-10 text-primary mb-3" />
+                              <button
+                                type="button"
+                                onClick={() => loadMap(formData.address)}
+                                className="bg-primary hover:bg-primary/90 text-white px-5 py-3 rounded-xl font-bold shadow-lg"
+                              >
+                                Show my address on the map
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
 
@@ -845,16 +1054,18 @@ function BookingPageContent() {
                         </div>
                       )}
 
-                      {dumpsterPlaced && (
+                      {mapLoaded && dumpsterPlaced && (
                         <div className="absolute bottom-3 right-3 flex gap-2">
                           <button
                             onClick={rotateLeft}
+                            aria-label="Rotate dumpster left"
                             className="w-10 h-10 bg-dark-800/90 hover:bg-dark-800 text-white rounded-full flex items-center justify-center shadow-lg border border-dark-600"
                           >
                             <RotateCcw className="w-5 h-5 text-primary" />
                           </button>
                           <button
                             onClick={rotateRight}
+                            aria-label="Rotate dumpster right"
                             className="w-10 h-10 bg-dark-800/90 hover:bg-dark-800 text-white rounded-full flex items-center justify-center shadow-lg border border-dark-600"
                           >
                             <RotateCw className="w-5 h-5 text-primary" />
@@ -868,9 +1079,33 @@ function BookingPageContent() {
                         <div className="w-5 h-3 bg-primary/50 border-2 border-primary rounded-sm"></div>
                         <span className="text-sm text-dark-300">22ft × 8ft dumpster</span>
                       </div>
-                      {dumpsterPlaced && <span className="text-primary text-sm font-medium">Pan map to position</span>}
+                      {mapLoaded && dumpsterPlaced && <span className="text-primary text-sm font-medium">Pan map to position</span>}
                     </div>
                   </div>
+
+                  {mapLoaded && mapAddress && (
+                    <p className="text-xs text-dark-400">
+                      Map is showing: <span className="text-dark-200">{mapAddress}</span>. Not your place? Fix the address above.
+                    </p>
+                  )}
+
+                  {addressError && (
+                    <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3 text-red-400 text-sm flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 flex-shrink-0 mt-0.5" />
+                      <span>{addressError}</span>
+                    </div>
+                  )}
+
+                  {outsideServiceArea && (
+                    <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3 text-sm flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 text-red-400 flex-shrink-0 mt-0.5" />
+                      <span className="text-red-300">
+                        That spot is outside our online service area (about {config.serviceRadius} miles from Mount Vernon).
+                        Call or text us at <a href={`tel:${config.phoneRaw}`} className="text-white font-semibold underline">{config.phone}</a> and
+                        we'll see what we can do.
+                      </span>
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-sm text-dark-300 mb-2">Placement notes (optional)</label>
@@ -882,6 +1117,58 @@ function BookingPageContent() {
                       className="w-full px-4 py-3 border border-dark-600 bg-dark-700 text-white rounded-lg focus:ring-2 focus:ring-primary/50 focus:border-primary outline-none transition-colors"
                     />
                   </div>
+
+                  <p className="text-sm text-dark-400">
+                    Map not working, or can't find your address?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        mapRequestRef.current += 1
+                        mapLoadingRef.current = false
+                        setMapLoading(false)
+                        if (polygonRef.current) {
+                          polygonRef.current.setMap(null)
+                          polygonRef.current = null
+                        }
+                        mapRef.current = null
+                        setMapLoaded(false)
+                        setDumpsterPlaced(false)
+                        setAddressError('')
+                        setMapAddress('')
+                        setFormData(prev => ({ ...prev, placementLat: null, placementLng: null }))
+                        setSkipMap(true)
+                      }}
+                      className="text-primary font-medium underline"
+                    >
+                      Skip the map and describe the spot instead
+                    </button>
+                  </p>
+                </div>
+              )}
+
+              {/* No map: describe the spot in words */}
+              {skipMap && (
+                <div className="space-y-3">
+                  <div>
+                    <h3 className="text-lg font-medium text-white mb-2">Where should we place the dumpster? *</h3>
+                    <p className="text-sm text-dark-400 mb-3">
+                      Tell us in a few words. We'll call or text you if we have any questions.
+                    </p>
+                    <input
+                      type="text"
+                      value={formData.placementNotes}
+                      onChange={(e) => setFormData(prev => ({ ...prev, placementNotes: e.target.value }))}
+                      placeholder="e.g., Left side of driveway, near garage"
+                      className="w-full px-4 py-3 border border-dark-600 bg-dark-700 text-white rounded-lg focus:ring-2 focus:ring-primary/50 focus:border-primary outline-none transition-colors"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSkipMap(false)}
+                    className="text-primary text-sm font-medium underline"
+                  >
+                    Use the map instead
+                  </button>
                 </div>
               )}
             </div>
@@ -894,6 +1181,9 @@ function BookingPageContent() {
                 <h2 className="text-xl font-semibold text-white mb-2">When do you need it?</h2>
                 <p className="text-dark-400 text-sm mb-4">
                   Pick a delivery date below. We deliver between 8am-12pm. Your 10-day rental starts on delivery day.
+                </p>
+                <p className="text-dark-400 text-sm -mt-2 mb-4">
+                  Need it today? Call <a href={`tel:${config.phoneRaw}`} className="text-primary font-medium hover:underline">{config.phone}</a> - we often can.
                 </p>
               </div>
 
@@ -1006,9 +1296,13 @@ function BookingPageContent() {
                     value={formData.customerPhone}
                     onChange={(e) => setFormData(prev => ({ ...prev, customerPhone: e.target.value }))}
                     placeholder="(618) 555-1234"
+                    autoComplete="tel"
                     className="w-full pl-10 px-4 py-3 border border-dark-600 bg-dark-700 text-white rounded-lg focus:ring-2 focus:ring-primary/50 focus:border-primary outline-none transition-colors text-lg"
                   />
                 </div>
+                {phoneDigits.length > 0 && !phoneValid && (
+                  <p className="text-xs text-amber-400 mt-1">Enter your 10-digit phone number, area code first.</p>
+                )}
               </div>
 
               {/* SMS Consent Checkbox - Required for Twilio A2P 10DLC compliance */}
@@ -1175,25 +1469,29 @@ function BookingPageContent() {
                 )}
               </div>
 
-              {/* Total */}
-              <div className="bg-primary/10 border border-primary/30 rounded-xl p-4">
-                <div className="flex justify-between items-center">
-                  <div>
-                    <p className="text-dark-300">Dumpster Rental</p>
-                    {getSurchargeTotal() > 0 && (
-                      <p className="text-dark-300">Surcharges</p>
-                    )}
-                    <p className="text-white font-bold text-lg mt-2">Total</p>
+              {/* Total - exactly what the payment page will charge */}
+              <div className="bg-primary/10 border border-primary/30 rounded-xl p-4 space-y-1.5">
+                <div className="flex justify-between text-dark-300">
+                  <span>Dumpster Rental</span>
+                  <span className="text-white">{formatMoney(checkoutTotals.baseCents)}</span>
+                </div>
+                {checkoutTotals.surchargeCents > 0 && (
+                  <div className="flex justify-between text-dark-300">
+                    <span>Special item fees</span>
+                    <span className="text-white">{formatMoney(checkoutTotals.surchargeCents)}</span>
                   </div>
-                  <div className="text-right">
-                    <p className="text-white">${getPrice()}</p>
-                    {getSurchargeTotal() > 0 && (
-                      <p className="text-white">${getSurchargeTotal()}</p>
-                    )}
-                    <p className="text-primary font-bold text-2xl mt-2">
-                      ${getPrice() + getSurchargeTotal()}
-                    </p>
-                  </div>
+                )}
+                <div className="flex justify-between text-dark-300">
+                  <span>Sales tax</span>
+                  <span className="text-white">{formatMoney(checkoutTotals.taxCents)}</span>
+                </div>
+                <div className="flex justify-between text-dark-300">
+                  <span>Card processing fee</span>
+                  <span className="text-white">{formatMoney(checkoutTotals.cardFeeCents)}</span>
+                </div>
+                <div className="flex justify-between items-center pt-2 mt-1 border-t border-primary/20">
+                  <span className="text-white font-bold text-lg">Total due today</span>
+                  <span className="text-primary font-bold text-2xl">{formatMoney(checkoutTotals.totalCents)}</span>
                 </div>
               </div>
 
@@ -1207,11 +1505,14 @@ function BookingPageContent() {
         </div>
 
         {/* Spacer for fixed bottom nav */}
-        <div className="h-24"></div>
+        <div className="h-32"></div>
       </div>
 
       {/* Fixed Navigation Buttons - Always visible at bottom */}
       <div className="fixed bottom-0 left-0 right-0 bg-dark-900 border-t border-dark-700 p-4 z-50">
+        {currentStep < 5 && getBlocker() && (
+          <p className="max-w-2xl mx-auto text-center text-xs text-amber-400 mb-2" role="status">{getBlocker()}</p>
+        )}
         <div className="max-w-2xl mx-auto flex gap-4">
           {currentStep > 1 && (
             <button
@@ -1250,7 +1551,7 @@ function BookingPageContent() {
               ) : (
                 <>
                   <CheckCircle className="w-5 h-5" />
-                  Book Now - ${getPrice() + getSurchargeTotal()}
+                  Book Now - {formatMoney(checkoutTotals.totalCents)}
                 </>
               )}
             </button>
