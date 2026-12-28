@@ -7,6 +7,8 @@
 //
 // ============================================
 
+import { TOWNS } from './lib/townData.js';
+
 export const config = {
 
   // ============================================
@@ -460,18 +462,73 @@ export function calculatePrice(dumpsterId, periodId) {
   return dumpster.pricing[periodId] || null;
 }
 
-export function isInServiceArea(lat, lng) {
+// Straight-line miles between two points.
+function milesApart(lat1, lng1, lat2, lng2) {
   const R = 3959; // Earth's radius in miles
-  const dLat = (lat - config.serviceAreaCenter.lat) * Math.PI / 180;
-  const dLng = (lng - config.serviceAreaCenter.lng) * Math.PI / 180;
-  const a = 
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a =
     Math.sin(dLat/2) * Math.sin(dLat/2) +
-    Math.cos(config.serviceAreaCenter.lat * Math.PI / 180) * 
-    Math.cos(lat * Math.PI / 180) * 
+    Math.cos(lat1 * Math.PI / 180) *
+    Math.cos(lat2 * Math.PI / 180) *
     Math.sin(dLng/2) * Math.sin(dLng/2);
-  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-  const distance = R * c;
-  return distance <= config.serviceRadius;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+}
+
+// How far past a listed town's center still counts as "in that town".
+// Enfield and Flora sit just inside the service radius, so without this an
+// address on the far side of town (or a rural address just outside it) was
+// refused even though the site advertises service there.
+const TOWN_GRACE_MILES = 5;
+
+export function isInServiceArea(lat, lng) {
+  const center = config.serviceAreaCenter;
+  if (milesApart(center.lat, center.lng, lat, lng) <= config.serviceRadius) return true;
+
+  return config.serviceTowns.some((name) => {
+    const town = TOWNS[name];
+    return !!town && milesApart(town.lat, town.lng, lat, lng) <= TOWN_GRACE_MILES;
+  });
+}
+
+// What an online booking actually charges at checkout: the rental price plus
+// any special-item fees, the flat rental tax and the card processing fee.
+// The booking page, the chat widget and /api/book all use this one function
+// so the total a customer sees is the total Stripe charges.
+export function calculateCheckoutTotals(baseCents, surchargeCents = 0) {
+  const base = Math.max(0, Math.round(baseCents || 0));
+  const surcharges = Math.max(0, Math.round(surchargeCents || 0));
+  const taxCents = config.payments.flatRentalTaxCents || 0;
+  const rate = config.payments.stripeProcessingRate || 0;
+  const flat = config.payments.stripeProcessingFlat || 0;
+  const beforeFee = base + surcharges + taxCents;
+  // Fee is sized so that after the card processor takes its cut, the
+  // business still receives the full amount before the fee.
+  const cardFeeCents = Math.round((beforeFee + flat) / (1 - rate) - beforeFee);
+  return {
+    baseCents: base,
+    surchargeCents: surcharges,
+    taxCents,
+    cardFeeCents,
+    totalCents: beforeFee + cardFeeCents,
+  };
+}
+
+// Special-item fees (mattress, couch, ...) for the counts a customer entered,
+// priced from config.surchargeItems. Items without a set fee are ignored.
+export function calculateSurcharges(surcharges) {
+  const lines = [];
+  let totalCents = 0;
+  Object.entries(surcharges || {}).forEach(([item, count]) => {
+    const def = config.surchargeItems.find(s => s.item === item);
+    const qty = Math.floor(Number(count) || 0);
+    if (def && def.fee && qty > 0) {
+      const cents = def.fee * 100 * qty;
+      lines.push({ item: def.item, count: qty, cents });
+      totalCents += cents;
+    }
+  });
+  return { lines, totalCents };
 }
 
 export default config;

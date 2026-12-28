@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@supabase/supabase-js'
-import { sendSMS, sendEmail } from '../../../lib/notifications'
+import { sendSMS, sendEmail, notifyOwner } from '../../../lib/notifications'
 import { config } from '../../../config'
 import { Resend } from 'resend'
 
@@ -162,7 +162,14 @@ ${bookingId ? `\n✅ Booking #${bookingId} created` : ''}
 Check admin panel for details!`
 
     try {
-      await sendSMS(config.phoneRaw, smsMessage)
+      // Text the owner/billing/operations phones, like every other alert.
+      // (This used to text the public business number, which is the texting
+      // line itself, so the alert could never arrive.)
+      const teamResult = await notifyOwner(smsMessage)
+      const delivered = (teamResult?.sms || []).some(r => r.success)
+      if (!delivered) {
+        await sendSMS(config.phoneRaw, smsMessage)
+      }
     } catch (smsError) {
       console.error('Error sending SMS notification:', smsError)
     }

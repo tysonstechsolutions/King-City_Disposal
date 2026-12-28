@@ -4,7 +4,7 @@ import BreadcrumbSchema from '../../components/BreadcrumbSchema'
 const startingPrice = config.dumpsters[0]?.pricing['10-day']
 
 export const metadata = {
-  title: `Book a Dumpster Online - From $${startingPrice} | ${config.businessName}`,
+  title: `Book a Dumpster Online - From $${startingPrice}`,
   description: `Book your dumpster rental online in under 2 minutes. Choose your size, drop a pin on the map for placement, pay securely, get same-day delivery in ${config.address.city}, IL and ${config.serviceTowns.length}+ Southern Illinois towns. From $${startingPrice}.`,
   alternates: {
     canonical: `${config.websiteUrl}/book`,

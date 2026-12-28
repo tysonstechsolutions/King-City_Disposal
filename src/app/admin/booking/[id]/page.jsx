@@ -5,6 +5,7 @@ import { useParams, useRouter } from 'next/navigation'
 import { config } from '../../../../config'
 import BookingDetailMap from '../../../../components/BookingDetailMap'
 import { useToast } from '../../../../components/Toast'
+import { addDays } from '../../../../lib/dates'
 import {
   ArrowLeft,
   Phone,
@@ -153,15 +154,12 @@ export default function BookingDetailPage() {
     try {
       const dumpster = getDumpsterInfo(booking.dumpster_size)
 
-      // Calculate pickup date (delivery + rental duration days)
-      const deliveryDate = new Date(booking.delivery_date)
+      // Calendar-day math (no time zones): pickup = delivery + rental duration,
+      // due = delivery + 15 days. If the invoice is sent after that, the send
+      // step moves the due date up to the day it goes out.
       const durationDays = parseInt(booking.rental_duration) || 10
-      const pickupDate = new Date(deliveryDate)
-      pickupDate.setDate(pickupDate.getDate() + durationDays)
-
-      // Calculate due date (delivery date + 15 days)
-      const dueDate = new Date(deliveryDate)
-      dueDate.setDate(dueDate.getDate() + 15)
+      const pickupDate = addDays(booking.delivery_date, durationDays)
+      const dueDate = addDays(booking.delivery_date, 15)
 
       const invoiceData = {
         booking_id: booking.id,
@@ -175,7 +173,7 @@ export default function BookingDetailPage() {
         dumpster_size: booking.dumpster_size,
         rental_duration: booking.rental_duration,
         delivery_date: booking.delivery_date,
-        pickup_date: pickupDate.toISOString().split('T')[0],
+        pickup_date: pickupDate,
         line_items: [
           {
             description: `${dumpster.name} Dumpster - ${booking.rental_duration} Rental`,
@@ -186,7 +184,7 @@ export default function BookingDetailPage() {
         tax_cents: 0,
         discount_cents: 0,
         total_cents: booking.price_cents || 0,
-        due_date: dueDate.toISOString().split('T')[0],
+        due_date: dueDate,
         notes: booking.placement_notes || null,
       }
 

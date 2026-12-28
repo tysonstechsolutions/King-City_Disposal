@@ -6,6 +6,7 @@ import { useRouter } from 'next/navigation'
 import { config } from '../../../config'
 import AdminNav from '../../../components/AdminNav'
 import { useToast } from '../../../components/Toast'
+import { dateOnly, dueDateRepairFor } from '../../../lib/dates'
 import {
   FileText,
   Plus,
@@ -47,6 +48,9 @@ export default function InvoicesPage() {
   const [creatingBatch, setCreatingBatch] = useState(false)
   const [batchResult, setBatchResult] = useState(null)
   const [linkCopied, setLinkCopied] = useState(false)
+  // One-click repair for invoices saved with a due date before the send day
+  const [showDueDateRepairs, setShowDueDateRepairs] = useState(false)
+  const [repairingDueDates, setRepairingDueDates] = useState(false)
 
   useEffect(() => {
     if (typeof window !== 'undefined' && !sessionStorage.getItem('adminToken')) {
@@ -77,6 +81,47 @@ export default function InvoicesPage() {
       console.error('Error fetching invoices:', err)
     }
     setLoading(false)
+  }
+
+  // Invoices saved (by the old invoice form) with a due date earlier than the
+  // day they were sent, and the due date each one should have.
+  const dueDateRepairs = useMemo(
+    () => invoices
+      .map((inv) => ({ invoice: inv, newDueDate: dueDateRepairFor(inv) }))
+      .filter((r) => r.newDueDate),
+    [invoices]
+  )
+
+  const fixDueDates = async () => {
+    setRepairingDueDates(true)
+    const token = sessionStorage.getItem('adminToken')
+    let fixed = 0
+    let failed = 0
+    for (const { invoice, newDueDate } of dueDateRepairs) {
+      try {
+        const response = await fetch(`/api/invoices/update?id=${invoice.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${token}`,
+          },
+          body: JSON.stringify({ due_date: newDueDate }),
+        })
+        if (response.ok) fixed++
+        else failed++
+      } catch (err) {
+        console.error('Error fixing due date:', invoice.invoice_number, err)
+        failed++
+      }
+    }
+    if (failed > 0) {
+      toast.error(`Fixed ${fixed}, but ${failed} could not be saved. Try again.`)
+    } else {
+      toast.success(`Fixed the due date on ${fixed} invoice${fixed === 1 ? '' : 's'}`)
+      setShowDueDateRepairs(false)
+    }
+    await fetchInvoices()
+    setRepairingDueDates(false)
   }
 
   const sendInvoice = async (e, invoice) => {
@@ -379,6 +424,54 @@ export default function InvoicesPage() {
       </header>
 
       <main className="max-w-7xl mx-auto px-4 py-6">
+        {/* One-click repair: due dates earlier than the day the invoice was sent */}
+        {dueDateRepairs.length > 0 && (
+          <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-4 mb-6">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+              <div className="flex items-start gap-3 flex-1">
+                <AlertTriangle className="w-5 h-5 text-amber-400 flex-shrink-0 mt-0.5" />
+                <div>
+                  <p className="font-semibold text-white">
+                    {dueDateRepairs.length} invoice{dueDateRepairs.length === 1 ? ' has' : 's have'} a due date earlier than the day {dueDateRepairs.length === 1 ? 'it was' : 'they were'} sent
+                  </p>
+                  <p className="text-sm text-dark-300">
+                    Fixing sets each due date to the day the invoice was sent. Nothing else changes.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowDueDateRepairs((v) => !v)}
+                  className="px-4 py-2 bg-dark-700 text-white rounded-lg font-medium hover:bg-dark-600 border border-dark-600"
+                >
+                  {showDueDateRepairs ? 'Hide list' : 'Show list'}
+                </button>
+                <button
+                  onClick={fixDueDates}
+                  disabled={repairingDueDates}
+                  className="flex items-center gap-2 px-4 py-2 bg-amber-500 text-dark-900 rounded-lg font-semibold hover:bg-amber-400 disabled:opacity-50"
+                >
+                  {repairingDueDates && <Loader2 className="w-4 h-4 animate-spin" />}
+                  {repairingDueDates ? 'Fixing...' : `Fix ${dueDateRepairs.length === 1 ? 'it' : `all ${dueDateRepairs.length}`}`}
+                </button>
+              </div>
+            </div>
+            {showDueDateRepairs && (
+              <div className="mt-4 border-t border-amber-500/20 pt-3 space-y-1.5 text-sm">
+                {dueDateRepairs.map(({ invoice, newDueDate }) => (
+                  <div key={invoice.id} className="flex flex-wrap items-center gap-x-3 gap-y-0.5">
+                    <span className="font-mono font-semibold text-white">{invoice.invoice_number}</span>
+                    <span className="text-dark-300">{invoice.customer_name}</span>
+                    <span className="text-dark-400">
+                      due {formatDate(dateOnly(invoice.due_date))} → <span className="text-amber-300 font-medium">{formatDate(newDueDate)}</span>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Stats Cards */}
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-6">
           <button
@@ -579,7 +672,7 @@ export default function InvoicesPage() {
                         )}
                         <span className="flex items-center gap-1">
                           <Calendar className="w-3.5 h-3.5" />
-                          {invoice.due_date ? `Due ${formatDate(invoice.due_date)}` : 'Due Upon Receipt'}
+                          {invoice.due_date ? `Due ${formatDate(dateOnly(invoice.due_date))}` : 'Due Upon Receipt'}
                         </span>
                       </div>
                     </div>

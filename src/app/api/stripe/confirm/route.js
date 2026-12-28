@@ -21,6 +21,7 @@ import {
   saveCardOnCustomer,
   notifyInvoicePaid,
 } from '../../../../lib/stripeBilling'
+import { finalizeBookingPayment } from '../../../../lib/bookingPayments'
 
 export const dynamic = 'force-dynamic'
 
@@ -137,7 +138,22 @@ export async function POST(request) {
       return NextResponse.json({ paid: true, ...result })
     }
 
-    // Other types (booking/extension/etc.) are owned by the webhook, which does
+    // ---- New booking ----
+    // Same handler the webhook uses. It marks the booking paid only if nobody
+    // has yet, so when the webhook already did the work this is a no-op, and
+    // when the webhook never arrives the customer still gets confirmed.
+    if (type === 'booking' && metadata.booking_id) {
+      const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || 'https://www.kingcitydisposal.com'
+      const result = await finalizeBookingPayment({
+        bookingId: metadata.booking_id,
+        session,
+        siteUrl,
+        source: 'payment-success page',
+      })
+      return NextResponse.json({ paid: true, handled: result.found, already_paid: result.alreadyPaid, type })
+    }
+
+    // Other types (extension/etc.) are owned by the webhook, which does
     // a lot more (confirmation emails, booking state). Don't duplicate that here.
     return NextResponse.json({ paid: true, handled: false, type })
   } catch (error) {

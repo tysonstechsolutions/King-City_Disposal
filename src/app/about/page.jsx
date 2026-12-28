@@ -16,7 +16,7 @@ import {
 } from 'lucide-react'
 
 export const metadata = {
-  title: `About Us - Locally Owned Dumpster Rental | ${config.businessName}`,
+  title: 'About Us - Locally Owned Dumpster Rental',
   description: `${config.businessName} is a locally owned dumpster rental company serving ${config.address.city}, IL and ${config.serviceTowns.length}+ communities in Southern Illinois. ${config.fleet['20yd'] + config.fleet['30yd']} dumpsters in our fleet, same-day delivery, transparent pricing.`,
   alternates: {
     canonical: `${config.websiteUrl}/about`,

@@ -7,6 +7,7 @@
 
 import { Resend } from 'resend';
 import { config } from '../config';
+import { formatCalendarDate } from './dates';
 
 // ============================================
 // HTML Escape Utility (XSS Prevention)
@@ -263,6 +264,12 @@ export function bookingConfirmationEmail(booking) {
         <span class="value">$${(booking.base_price_cents / 100).toFixed(2)}</span>
       </div>
       ` : ''}
+      ${booking.surcharge_cents > 0 ? `
+      <div class="details-row">
+        <span class="label">Special Item Fees:</span>
+        <span class="value">$${(booking.surcharge_cents / 100).toFixed(2)}</span>
+      </div>
+      ` : ''}
       ${booking.tax_cents > 0 ? `
       <div class="details-row">
         <span class="label">Illinois Sales Tax:</span>
@@ -315,6 +322,7 @@ Duration: ${booking.rental_duration}
 Address: ${booking.address}
 ${booking.placement_notes ? `Placement: ${booking.placement_notes}` : ''}
 ${booking.base_price_cents ? `Rental Price: $${(booking.base_price_cents / 100).toFixed(2)}` : ''}
+${booking.surcharge_cents > 0 ? `Special Item Fees: $${(booking.surcharge_cents / 100).toFixed(2)}` : ''}
 ${booking.tax_cents > 0 ? `Illinois Sales Tax: $${(booking.tax_cents / 100).toFixed(2)}` : ''}
 ${booking.stripe_fee_cents > 0 ? `Card Processing Fee: $${(booking.stripe_fee_cents / 100).toFixed(2)}` : ''}
 ${booking.price_cents ? `Total Paid: $${(booking.price_cents / 100).toFixed(2)}` : ''}
@@ -421,7 +429,7 @@ export function invoiceEmail(invoice) {
 
     ${lineItemsHtml}
 
-    ${invoice.due_date ? `<p style="text-align: center;">Due: ${new Date(invoice.due_date).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' })}</p>` : ''}
+    ${invoice.due_date ? `<p style="text-align: center;">Due: ${formatCalendarDate(invoice.due_date, { month: 'long', day: 'numeric', year: 'numeric' })}</p>` : ''}
 
     <p style="text-align: center;">
       <a href="${escapeHtml(invoiceUrl)}" class="btn">View Invoice</a>
@@ -451,7 +459,7 @@ ${config.phone}
 Hi ${invoice.customer_name?.split(' ')[0] || 'there'},
 ${billToText}
 ${lineItemsText}
-${invoice.due_date ? `\nDue Date: ${new Date(invoice.due_date).toLocaleDateString()}` : ''}
+${invoice.due_date ? `\nDue Date: ${formatCalendarDate(invoice.due_date, { month: 'numeric', day: 'numeric', year: 'numeric' })}` : ''}
 
 View Invoice: ${invoiceUrl}
 

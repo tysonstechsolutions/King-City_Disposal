@@ -4,6 +4,7 @@ import { useState, useEffect } from 'react'
 import { useParams, useSearchParams } from 'next/navigation'
 import Image from 'next/image'
 import { config } from '../../../config'
+import { dateOnly } from '../../../lib/dates'
 import {
   FileText,
   Calendar,
@@ -160,7 +161,7 @@ export default function BatchPayPage() {
                         </div>
                         <div className="flex items-center gap-1 text-sm text-dark-400 mt-1">
                           <Calendar className="w-3.5 h-3.5" />
-                          {inv.due_date ? `Due ${formatDate(inv.due_date)}` : formatDate(inv.invoice_date)}
+                          {inv.due_date ? `Due ${formatDate(dateOnly(inv.due_date))}` : formatDate(inv.invoice_date)}
                         </div>
                       </div>
                       <div className="text-right">
