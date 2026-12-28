@@ -1,33 +1,32 @@
 // ============================================
 // AUTOMATED REMINDERS CRON JOB
 // ============================================
-// 
-// Run this daily via Vercel Cron or external service
+//
+// Runs once a day (scheduled in vercel.json, 14:00 UTC = 8am CST / 9am CDT).
 // Sends:
-// - Day-before delivery reminders
-// - Day-before pickup reminders  
-// - Post-rental review requests (2 days after completion)
+// - Day-before delivery reminders (bookings marked "confirmed")
+// - Day-before pickup reminders (bookings marked "delivered")
+// - Review requests 2 days after a job is completed - ONLY once a real
+//   Google review link is set in config.js (social.google or googlePlaceId)
 //
-// SETUP (Vercel Cron):
-// Add to vercel.json:
-// {
-//   "crons": [{
-//     "path": "/api/cron/reminders",
-//     "schedule": "0 14 * * *"  // 2pm UTC = 8am CST
-//   }]
-// }
+// Vercel only runs this when the CRON_SECRET environment variable is set
+// (Vercel -> Project -> Settings -> Environment Variables). Without it every
+// call is refused and nothing is sent.
 //
-// Or use external: cron-job.org, easycron.com, etc.
-// 
+// All dates are worked out in Central time, as plain YYYY-MM-DD calendar
+// days (see src/lib/dates.js).
 // ============================================
 
 import { NextResponse } from 'next/server';
 import { config } from '../../../../config';
 import { sendSMS } from '../../../../lib/notifications';
+import { todayDateString, addDays, dateOnly, dateInBusinessZone, daysBetween } from '../../../../lib/dates';
+
+export const dynamic = 'force-dynamic';
 
 const getSupabaseKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY || config.supabase.anonKey;
 
-// Verify cron secret (optional security)
+// Verify cron secret
 function verifyCronSecret(request) {
   const authHeader = request.headers.get('authorization');
   const cronSecret = process.env.CRON_SECRET;
@@ -35,7 +34,8 @@ function verifyCronSecret(request) {
   return authHeader === `Bearer ${cronSecret}`;
 }
 
-// Query Supabase
+// Query Supabase. Returns { ok, rows } so a failed query (for example a
+// column that does not exist yet) is not mistaken for "nothing to send".
 async function queryBookings(filter) {
   const supabaseUrl = config.supabase.url;
 
@@ -50,8 +50,25 @@ async function queryBookings(filter) {
   );
 
   if (response.ok) {
-    return response.json();
+    return { ok: true, rows: await response.json() };
   }
+  return { ok: false, rows: [], error: (await response.text().catch(() => '')).slice(0, 200) };
+}
+
+// Bookings that still need a reminder. `sentColumn` records that the
+// reminder went out. If that column is missing from the database, fall back
+// to the plain query: this job runs once a day and each booking only
+// qualifies on one day, so it still gets exactly one reminder.
+async function bookingsNeedingReminder(filter, sentColumn, errors) {
+  const tracked = await queryBookings(`${filter}&${sentColumn}=is.null`);
+  if (tracked.ok) return tracked.rows;
+
+  const plain = await queryBookings(filter);
+  if (plain.ok) {
+    errors.push(`"${sentColumn}" could not be read (${tracked.error}); sent reminders without it`);
+    return plain.rows;
+  }
+  errors.push(`Booking lookup failed: ${plain.error}`);
   return [];
 }
 
@@ -70,6 +87,19 @@ async function updateBooking(id, updates) {
   });
 }
 
+// A real place for customers to leave a Google review, or null when none has
+// been set up yet (config still holds the "#" placeholder).
+function getReviewLink() {
+  const profile = config.social?.google;
+  if (profile && /^https?:\/\//.test(profile)) return profile;
+  if (config.googlePlaceId) {
+    return `https://search.google.com/local/writereview?placeid=${config.googlePlaceId}`;
+  }
+  return null;
+}
+
+const firstNameOf = (booking) => (booking.customer_name || '').split(' ')[0] || 'there';
+
 // ============================================
 // MAIN CRON HANDLER
 // ============================================
@@ -87,20 +117,16 @@ export async function GET(request) {
   };
 
   try {
-    const today = new Date();
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const tomorrowStr = tomorrow.toISOString().split('T')[0];
-
-    const twoDaysAgo = new Date(today);
-    twoDaysAgo.setDate(twoDaysAgo.getDate() - 2);
-    const twoDaysAgoStr = twoDaysAgo.toISOString().split('T')[0];
+    const today = todayDateString();        // Central time
+    const tomorrowStr = addDays(today, 1);
 
     // ========================================
     // 1. DELIVERY REMINDERS (day before)
     // ========================================
-    const deliveryBookings = await queryBookings(
-      `delivery_date=eq.${tomorrowStr}&status=eq.confirmed&delivery_reminder_sent=is.null`
+    const deliveryBookings = await bookingsNeedingReminder(
+      `delivery_date=eq.${tomorrowStr}&status=eq.confirmed`,
+      'delivery_reminder_sent',
+      results.errors
     );
 
     for (const booking of deliveryBookings) {
@@ -108,7 +134,7 @@ export async function GET(request) {
         const phone = booking.customer_phone;
         const dumpster = config.dumpsters.find(d => d.id === booking.dumpster_size);
 
-        const message = `Hi ${(booking.customer_name || '').split(' ')[0] || 'there'}! 🚛
+        const message = `Hi ${firstNameOf(booking)}! 🚛
 
 Your ${dumpster?.name || 'dumpster'} arrives TOMORROW between 8am-12pm.
 
@@ -135,29 +161,29 @@ Questions? Reply to this text or call ${config.phone}
     // ========================================
     // 2. PICKUP REMINDERS (day before rental ends)
     // ========================================
-    // Calculate pickup dates: delivery_date + rental_duration
-    const pickupBookings = await queryBookings(
-      `status=eq.delivered&pickup_reminder_sent=is.null`
+    // Pickup day = delivery day + rental length (paid extensions are already
+    // added to rental_duration).
+    const pickupBookings = await bookingsNeedingReminder(
+      `status=eq.delivered`,
+      'pickup_reminder_sent',
+      results.errors
     );
 
     for (const booking of pickupBookings) {
       try {
-        // Calculate when rental ends
-        const deliveryDate = new Date(booking.delivery_date);
+        const deliveryDay = dateOnly(booking.delivery_date);
+        if (!deliveryDay) continue;
         const durationMatch = booking.rental_duration?.match(/(\d+)-day/);
         const rentalDays = durationMatch ? parseInt(durationMatch[1]) : 10;
-        const pickupDate = new Date(deliveryDate);
-        pickupDate.setDate(pickupDate.getDate() + rentalDays);
 
         // Check if pickup is tomorrow
-        const pickupDateStr = pickupDate.toISOString().split('T')[0];
-        if (pickupDateStr !== tomorrowStr) continue;
+        if (addDays(deliveryDay, rentalDays) !== tomorrowStr) continue;
 
         const phone = booking.customer_phone;
         const dumpster = config.dumpsters.find(d => d.id === booking.dumpster_size);
         const dailyRate = dumpster?.dailyExtension || 20;
 
-        const message = `Hi ${(booking.customer_name || '').split(' ')[0] || 'there'}! ⏰
+        const message = `Hi ${firstNameOf(booking)}! ⏰
 
 Your rental ends TOMORROW. We'll pick up your ${dumpster?.name || 'dumpster'} between 8am-5pm.
 
@@ -182,26 +208,24 @@ All done? Make sure nothing is blocking the dumpster!
     // ========================================
     // 3. REVIEW REQUESTS (2 days after completion)
     // ========================================
-    const completedBookings = await queryBookings(
-      `status=eq.completed&review_request_sent=is.null`
-    );
+    // Only with a real review link, and only for jobs finished in the last two
+    // weeks, so switching this on never texts every past customer at once.
+    const reviewLink = getReviewLink();
+    if (reviewLink) {
+      const completed = await queryBookings(`status=eq.completed&review_request_sent=is.null`);
+      if (!completed.ok) {
+        results.errors.push(`Review requests skipped: ${completed.error}`);
+      }
 
-    for (const booking of completedBookings) {
-      try {
-        // Check if completed 2+ days ago
-        const completedDate = new Date(booking.completed_at || booking.updated_at);
-        const daysSinceCompletion = Math.floor((today - completedDate) / (1000 * 60 * 60 * 24));
+      for (const booking of completed.rows) {
+        try {
+          const completedDay = dateInBusinessZone(booking.completed_at || booking.updated_at);
+          const daysSinceCompletion = completedDay ? daysBetween(completedDay, today) : null;
+          if (daysSinceCompletion === null || daysSinceCompletion < 2 || daysSinceCompletion > 14) continue;
 
-        if (daysSinceCompletion < 2) continue;
+          const phone = booking.customer_phone;
 
-        const phone = booking.customer_phone;
-        const firstName = (booking.customer_name || '').split(' ')[0] || 'there';
-
-        // Use Google Business Profile link if available
-        const reviewLink = config.social?.google ||
-          `https://search.google.com/local/writereview?placeid=${config.googlePlaceId || ''}`;
-
-        const message = `Hi ${firstName}! Thanks for choosing ${config.businessName}! 🙏
+          const message = `Hi ${firstNameOf(booking)}! Thanks for choosing ${config.businessName}! 🙏
 
 How did we do? We'd really appreciate a quick Google review - it helps other folks find us!
 
@@ -210,14 +234,15 @@ How did we do? We'd really appreciate a quick Google review - it helps other fol
 Thanks again!
 - The ${config.businessName} Team`;
 
-        const result = await sendSMS(phone, message);
-        if (result.success) {
-          await updateBooking(booking.id, { review_request_sent: new Date().toISOString() });
-          results.reviewRequests++;
-          console.log(`✅ Review request sent to ${booking.customer_name}`);
+          const result = await sendSMS(phone, message);
+          if (result.success) {
+            await updateBooking(booking.id, { review_request_sent: new Date().toISOString() });
+            results.reviewRequests++;
+            console.log(`✅ Review request sent to ${booking.customer_name}`);
+          }
+        } catch (e) {
+          results.errors.push(`Review request failed for ${booking.id}: ${e.message}`);
         }
-      } catch (e) {
-        results.errors.push(`Review request failed for ${booking.id}: ${e.message}`);
       }
     }
 
@@ -226,12 +251,13 @@ Thanks again!
     return NextResponse.json({
       success: true,
       ...results,
+      reviewRequestsEnabled: !!reviewLink,
       timestamp: new Date().toISOString(),
     });
 
   } catch (error) {
     console.error('Cron error:', error);
-    return NextResponse.json({ 
+    return NextResponse.json({
       error: error.message,
       ...results,
     }, { status: 500 });

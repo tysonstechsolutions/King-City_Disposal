@@ -264,6 +264,12 @@ export function bookingConfirmationEmail(booking) {
         <span class="value">$${(booking.base_price_cents / 100).toFixed(2)}</span>
       </div>
       ` : ''}
+      ${booking.surcharge_cents > 0 ? `
+      <div class="details-row">
+        <span class="label">Special Item Fees:</span>
+        <span class="value">$${(booking.surcharge_cents / 100).toFixed(2)}</span>
+      </div>
+      ` : ''}
       ${booking.tax_cents > 0 ? `
       <div class="details-row">
         <span class="label">Illinois Sales Tax:</span>
@@ -316,6 +322,7 @@ Duration: ${booking.rental_duration}
 Address: ${booking.address}
 ${booking.placement_notes ? `Placement: ${booking.placement_notes}` : ''}
 ${booking.base_price_cents ? `Rental Price: $${(booking.base_price_cents / 100).toFixed(2)}` : ''}
+${booking.surcharge_cents > 0 ? `Special Item Fees: $${(booking.surcharge_cents / 100).toFixed(2)}` : ''}
 ${booking.tax_cents > 0 ? `Illinois Sales Tax: $${(booking.tax_cents / 100).toFixed(2)}` : ''}
 ${booking.stripe_fee_cents > 0 ? `Card Processing Fee: $${(booking.stripe_fee_cents / 100).toFixed(2)}` : ''}
 ${booking.price_cents ? `Total Paid: $${(booking.price_cents / 100).toFixed(2)}` : ''}
